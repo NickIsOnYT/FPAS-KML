@@ -1,1 +1,1 @@
-"""Regression tests for the FPAS KML app."""
+"""Regression tests for the FPAS alert viewer."""

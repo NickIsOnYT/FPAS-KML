@@ -1,12 +1,10 @@
-from flask import Flask, Response, jsonify, redirect, render_template_string, request, url_for
+from flask import Flask, jsonify, redirect, render_template_string, request, url_for
 import requests
-import simplekml
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 import time
 import sys
-import importlib  # Dynamic hot-reloading
 import math
 import gc         # Memory optimization
 import os         # Local directory path mapping
@@ -15,8 +13,6 @@ import re         # Detect links in alert text
 import html       # Escape popup link content safely
 import uuid
 import socket
-import struct
-import zlib
 from datetime import datetime, timezone
 
 import translations
@@ -39,11 +35,126 @@ VISIBILITY_SETTINGS_PATH = os.path.join(CACHE_DIR, 'visibility_settings.json')
 CUSTOM_ALERTS_PATH = os.path.join(CACHE_DIR, 'custom_alerts.json')
 settings_lock = threading.Lock()
 refresh_requested = threading.Event()
-REFRESH_INTERVAL_SECONDS = 60
+fetching_paused = threading.Event()
+sync_in_progress = False
+sync_generation = 0
+DEFAULT_REFRESH_INTERVAL_SECONDS = 60
+MIN_REFRESH_INTERVAL_SECONDS = 30
+MAX_REFRESH_INTERVAL_SECONDS = 86400
+MAX_ALERT_RADIUS_KM = 20000
+EARTH_MEAN_RADIUS_KM = 6371.0088
+DESKTOP_MODE = False
+DEFAULT_ALERT_AREA_SETTINGS = {
+    "area_mode": "area",
+    "min_lat": -90.0,
+    "max_lat": 90.0,
+    "min_lon": -180.0,
+    "max_lon": 180.0,
+    "center_lat": 0.0,
+    "center_lon": 0.0,
+    "radius_km": 100.0,
+}
 MAX_CAP_XML_UPLOAD_BYTES = 5 * 1024 * 1024
 CAP_LONGITUDE_TOLERANCE = 0.02
 sync_state_lock = threading.Lock()
-next_sync_at = time.time() + REFRESH_INTERVAL_SECONDS
+next_sync_at = time.time() + DEFAULT_REFRESH_INTERVAL_SECONDS
+FETCH_CONTROLS_HTML = """
+<div class="fetch-controls" aria-label="Alert fetching controls">
+    <button type="button" data-fetch-refresh>Refresh now</button>
+    <button type="button" data-fetch-toggle aria-pressed="false">Pause fetching</button>
+    <span class="fetch-status" data-fetch-status>Loading fetch status...</span>
+</div>
+"""
+FETCH_CONTROLS_SCRIPT = """
+<script>
+(() => {
+    const refreshButton = document.querySelector('[data-fetch-refresh]');
+    const pauseButton = document.querySelector('[data-fetch-toggle]');
+    const status = document.querySelector('[data-fetch-status]');
+    let lastSyncing = false;
+    let lastSyncGeneration = null;
+    let requestedSyncGeneration = null;
+    let requestPending = false;
+
+    async function updateFetchStatus() {
+        try {
+            const response = await fetch('/sync-status', { cache: 'no-store' });
+            if (!response.ok) throw new Error(`Status unavailable (${response.status})`);
+            const state = await response.json();
+            const paused = Boolean(state.paused);
+            const syncing = Boolean(state.syncing);
+            const generation = Number(state.sync_generation);
+            pauseButton.textContent = paused ? 'Resume fetching' : 'Pause fetching';
+            pauseButton.setAttribute('aria-pressed', String(paused));
+            refreshButton.disabled = syncing || requestPending;
+            status.textContent = syncing
+                ? (paused ? 'Finishing current fetch...' : 'Fetching alerts...')
+                : paused
+                    ? 'Automatic fetching paused'
+                    : `Next fetch in ${state.seconds_until_sync ?? '--'}s`;
+            if (
+                requestedSyncGeneration !== null &&
+                generation >= requestedSyncGeneration &&
+                !syncing
+            ) {
+                window.dispatchEvent(new CustomEvent('alerts-server-sync-complete'));
+                requestedSyncGeneration = null;
+            } else if (lastSyncing && !syncing) {
+                window.dispatchEvent(new CustomEvent('alerts-server-sync-complete'));
+            }
+            lastSyncing = syncing;
+            lastSyncGeneration = generation;
+        } catch (error) {
+            console.error('Unable to read fetch status:', error);
+            status.textContent = 'Fetch status unavailable';
+        }
+    }
+
+    refreshButton.addEventListener('click', async () => {
+        if (lastSyncGeneration === null) await updateFetchStatus();
+        const generationBeforeRequest = lastSyncGeneration;
+        requestPending = true;
+        refreshButton.disabled = true;
+        status.textContent = 'Refresh requested...';
+        try {
+            const response = await fetch('/refresh', { method: 'POST' });
+            if (!response.ok) throw new Error(`Refresh request failed (${response.status})`);
+            if (Number.isFinite(generationBeforeRequest)) {
+                requestedSyncGeneration = generationBeforeRequest + 1;
+            }
+        } catch (error) {
+            console.error('Unable to request alert refresh:', error);
+            status.textContent = 'Refresh request failed';
+        } finally {
+            requestPending = false;
+            updateFetchStatus();
+        }
+    });
+
+    pauseButton.addEventListener('click', async () => {
+        pauseButton.disabled = true;
+        const paused = pauseButton.getAttribute('aria-pressed') !== 'true';
+        try {
+            const response = await fetch('/fetch-control', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ paused })
+            });
+            if (!response.ok) throw new Error(`Fetch control failed (${response.status})`);
+            await updateFetchStatus();
+        } catch (error) {
+            console.error('Unable to update fetch control:', error);
+            status.textContent = 'Unable to update fetch control';
+        } finally {
+            pauseButton.disabled = false;
+        }
+    });
+
+    updateFetchStatus();
+    setInterval(updateFetchStatus, 2000);
+})();
+</script>
+"""
 
 def load_hidden_alert_ids():
     settings = load_visibility_settings()
@@ -67,6 +178,155 @@ def load_show_all_custom_alerts():
 
 def save_show_all_custom_alerts(show_all):
     update_visibility_settings(show_all_custom_alerts=bool(show_all))
+
+def load_show_category_copy_buttons():
+    value = load_visibility_settings().get("show_category_copy_buttons", False)
+    return value if isinstance(value, bool) else False
+
+def save_show_category_copy_buttons(show_buttons):
+    update_visibility_settings(show_category_copy_buttons=bool(show_buttons))
+
+def load_refresh_interval_seconds():
+    value = load_visibility_settings().get(
+        "refresh_interval_seconds",
+        DEFAULT_REFRESH_INTERVAL_SECONDS,
+    )
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and MIN_REFRESH_INTERVAL_SECONDS <= value <= MAX_REFRESH_INTERVAL_SECONDS
+    ):
+        return value
+    return DEFAULT_REFRESH_INTERVAL_SECONDS
+
+def save_refresh_interval_seconds(interval_seconds):
+    update_visibility_settings(refresh_interval_seconds=interval_seconds)
+
+def load_alert_area_settings():
+    saved_settings = load_visibility_settings()
+    defaults = DEFAULT_ALERT_AREA_SETTINGS
+
+    def setting_number(key, minimum, maximum):
+        value = saved_settings.get(f"alert_{key}", defaults[key])
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and minimum <= value <= maximum
+        ):
+            return float(value)
+        return defaults[key]
+
+    min_lat = setting_number("min_lat", -90.0, 90.0)
+    max_lat = setting_number("max_lat", -90.0, 90.0)
+    min_lon = setting_number("min_lon", -180.0, 180.0)
+    max_lon = setting_number("max_lon", -180.0, 180.0)
+    if min_lat >= max_lat or min_lon >= max_lon:
+        min_lat = defaults["min_lat"]
+        max_lat = defaults["max_lat"]
+        min_lon = defaults["min_lon"]
+        max_lon = defaults["max_lon"]
+
+    area_mode = saved_settings.get("alert_area_mode", defaults["area_mode"])
+    if area_mode not in ("area", "radius"):
+        area_mode = defaults["area_mode"]
+
+    return {
+        "area_mode": area_mode,
+        "min_lat": min_lat,
+        "max_lat": max_lat,
+        "min_lon": min_lon,
+        "max_lon": max_lon,
+        "center_lat": setting_number("center_lat", -90.0, 90.0),
+        "center_lon": setting_number("center_lon", -180.0, 180.0),
+        "radius_km": setting_number("radius_km", 1.0, MAX_ALERT_RADIUS_KM),
+    }
+
+def save_alert_area_settings(area_settings):
+    update_visibility_settings(
+        alert_area_mode=area_settings["area_mode"],
+        alert_min_lat=area_settings["min_lat"],
+        alert_max_lat=area_settings["max_lat"],
+        alert_min_lon=area_settings["min_lon"],
+        alert_max_lon=area_settings["max_lon"],
+        alert_center_lat=area_settings["center_lat"],
+        alert_center_lon=area_settings["center_lon"],
+        alert_radius_km=area_settings["radius_km"],
+    )
+
+def get_alert_search_bounding_boxes(area_settings):
+    if area_settings["area_mode"] == "area":
+        return [{
+            "min_lat": area_settings["min_lat"],
+            "max_lat": area_settings["max_lat"],
+            "min_lon": area_settings["min_lon"],
+            "max_lon": area_settings["max_lon"],
+        }]
+
+    center_lat = area_settings["center_lat"]
+    center_lon = area_settings["center_lon"]
+    angular_radius = min(
+        math.pi,
+        area_settings["radius_km"] / EARTH_MEAN_RADIUS_KM,
+    )
+    center_lat_radians = math.radians(center_lat)
+    latitude_delta = math.degrees(angular_radius)
+    min_lat = max(-90.0, center_lat - latitude_delta)
+    max_lat = min(90.0, center_lat + latitude_delta)
+    includes_pole = min_lat <= -90.0 or max_lat >= 90.0
+
+    if includes_pole or angular_radius >= math.pi:
+        longitude_delta = 180.0
+    else:
+        longitude_ratio = min(
+            1.0,
+            math.sin(angular_radius) / math.cos(center_lat_radians),
+        )
+        longitude_delta = math.degrees(math.asin(longitude_ratio))
+
+    if longitude_delta >= 180.0:
+        longitude_segments = [(-180.0, 180.0)]
+    else:
+        west = center_lon - longitude_delta
+        east = center_lon + longitude_delta
+        if west < -180.0:
+            longitude_segments = [(west + 360.0, 180.0), (-180.0, east)]
+        elif east > 180.0:
+            longitude_segments = [(west, 180.0), (-180.0, east - 360.0)]
+        else:
+            longitude_segments = [(west, east)]
+
+    return [
+        {
+            "min_lat": min_lat,
+            "max_lat": max_lat,
+            "min_lon": min_lon,
+            "max_lon": max_lon,
+        }
+        for min_lon, max_lon in longitude_segments
+    ]
+
+def fetch_active_alert_ids(area_settings):
+    active_ids = set()
+    url = f"{API_BASE_URL}/alert/area"
+    for bounding_box in get_alert_search_bounding_boxes(area_settings):
+        response = requests.get(url, params=bounding_box, timeout=10)
+        if response.status_code != 200:
+            return None, response.status_code
+        response_ids = response.json()
+        if not isinstance(response_ids, list):
+            raise ValueError("The alert service returned an invalid alert ID list.")
+        active_ids.update(str(alert_id) for alert_id in response_ids)
+    return active_ids, None
+
+def parse_setting_number(form, name, minimum, maximum):
+    try:
+        value = float(form.get(name, ""))
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} must be a number.") from error
+    if not math.isfinite(value) or not minimum <= value <= maximum:
+        raise ValueError(f"{name} is outside its allowed range.")
+    return value
 
 def update_visibility_settings(**updates):
     temporary_path = f"{VISIBILITY_SETTINGS_PATH}.tmp"
@@ -375,7 +635,7 @@ def get_web_alerts():
     with cache_lock:
         current_new_ids = set(NEW_ALERT_IDS)
     for alert in alerts:
-        polygon_color, pin_color = get_kml_color_palette(alert.get("severity", "Unknown"))
+        polygon_color, pin_color = get_alert_color_palette(alert.get("severity", "Unknown"))
         geometries = []
         all_coordinates = []
         for geometry in alert.get("geometries", []):
@@ -390,6 +650,16 @@ def get_web_alerts():
             })
 
         center_lon, center_lat = calculate_coordinate_centroid(all_coordinates)
+        is_new = str(alert.get("id", "")) in current_new_ids
+        if is_new:
+            categories = ["New Alerts"]
+        else:
+            categories = list(dict.fromkeys(
+                get_alert_category(geometry["event_title"], alert.get("event_type", "Alert"))
+                for geometry in geometries
+            ))
+            if not categories:
+                categories = [get_alert_category(alert.get("event_type", "Alert"), alert.get("event_type", "Alert"))]
 
         web_alerts.append({
             "id": str(alert.get("id", "")),
@@ -406,14 +676,15 @@ def get_web_alerts():
                 if geometry.get("instruction")
             ), ""),
             "source_url": alert.get("source_url") or f"{API_BASE_URL}/alert/{alert.get('id', '')}",
-            "is_new": str(alert.get("id", "")) in current_new_ids,
+            "is_new": is_new,
+            "categories": categories,
             "links": [
                 link for link in get_unique_alert_links(alert)
                 if link != (alert.get("source_url") or f"{API_BASE_URL}/alert/{alert.get('id', '')}")
             ],
             "center": [center_lat, center_lon],
-            "polygon_color": f"#{kml_color_to_hex(polygon_color)}",
-            "pin_color": f"#{kml_color_to_hex(pin_color)}",
+            "polygon_color": polygon_color,
+            "pin_color": pin_color,
             "geometries": geometries
         })
 
@@ -457,69 +728,27 @@ def load_local_disk_cache():
     except Exception as dir_err:
         print(f"[Initialization] Error accessing cache directory: {dir_err}", flush=True)
 
-def get_kml_color_palette(severity):
-    """
-    Returns (polygon_color_kml, pin_color_kml) in KML aabbggrr format.
-    Pins match the hue family of their polygons but use maximum brightness/contrast.
-    """
+def get_alert_color_palette(severity):
     sev_clean = str(severity).strip().lower()
 
     if 'extreme' in sev_clean:
-        poly_color = 'b0800080'  # Semi-transparent Purple (#800080)
-        pin_color  = 'ffff00ff'  # High-contrast Magenta / Neon Pink (#FF00FF)
+        return "#800080", "#ff00ff"
     elif 'severe' in sev_clean:
-        poly_color = 'b00000ff'  # Semi-transparent Red (#FF0000)
-        pin_color  = 'ff8080ff'  # High-contrast Light Coral Red (#FF8080)
+        return "#ff0000", "#ff8080"
     elif 'moderate' in sev_clean:
-        poly_color = 'b000a5ff'  # Semi-transparent Orange (#FFA500)
-        pin_color  = 'ff00d7ff'  # High-contrast Electric Gold (#FFD700)
+        return "#ffa500", "#ffd700"
     elif 'minor' in sev_clean:
-        poly_color = 'b0efae00'  # High-contrast Electric Light Blue (#00AEEF)
-        pin_color  = 'ffe6d800'  # Semi-transparent Deep Cyan / Teal (#00D8E6)
-    else:  # Handles "UNKNOWN", "Notice", "Informational", etc.
-        poly_color = 'b0aaaaaa'  # Semi-transparent Gray (#AAAAAA)
-        pin_color  = 'ffffffff'  # Pure White (#FFFFFF)
-    return poly_color, pin_color
+        return "#00aeef", "#00d8e6"
+    return "#aaaaaa", "#ffffff"
 
-def build_kml_pin_icon():
-    width, height = 48, 64
-    image_rows = []
-    for y in range(height):
-        row = bytearray([0])
-        for x in range(width):
-            in_head = (x - 24) ** 2 + (y - 22) ** 2 <= 15 ** 2
-            in_tip = y >= 24 and abs(x - 24) <= (61 - y) * 0.43
-            row.extend((255, 255, 255, 255) if in_head or in_tip else (0, 0, 0, 0))
-        image_rows.append(row)
-
-    def png_chunk(chunk_type, data):
-        return (
-            struct.pack(">I", len(data))
-            + chunk_type
-            + data
-            + struct.pack(">I", zlib.crc32(chunk_type + data) & 0xFFFFFFFF)
-        )
-
-    image_data = zlib.compress(b"".join(image_rows))
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
-        + png_chunk(b"IDAT", image_data)
-        + png_chunk(b"IEND", b"")
-    )
-
-KML_PIN_ICON = build_kml_pin_icon()
-
-@app.route('/kml-pin.png')
-def serve_kml_pin_icon():
-    return Response(KML_PIN_ICON, mimetype='image/png')
-
-def kml_color_to_hex(kml_color_str):
-    """Converts a KML color string (aabbggrr) to a standard CSS hex string (rrggbb)."""
-    if len(kml_color_str) == 8:
-        b, g, r = kml_color_str[2:4], kml_color_str[4:6], kml_color_str[6:8]
-        return f"{r}{g}{b}"
-    return "333333"
+def get_alert_category(event_title, fallback_event):
+    lookup_event = str(event_title).strip().lower()
+    if lookup_event in translations.CATEGORY_MAPPING:
+        return translations.CATEGORY_MAPPING[lookup_event]
+    fallback = str(fallback_event).strip().lower()
+    if fallback in translations.CATEGORY_MAPPING:
+        return translations.CATEGORY_MAPPING[fallback]
+    return "Uncategorized Alerts"
 
 def calculate_coordinate_centroid(coordinates):
     if not coordinates:
@@ -533,66 +762,6 @@ def calculate_coordinate_centroid(coordinates):
         longitude = math.degrees(math.atan2(longitude_sin, longitude_cos))
     latitude = sum(coord[1] for coord in coordinates) / len(coordinates)
     return (longitude, latitude)
-
-def calculate_centroid_from_geometries(geometries):
-    all_coords = []
-    for geom in geometries:
-        all_coords.extend(geom["coords"])
-    unique_coords = list(set(tuple(coord) for coord in all_coords))
-    return calculate_coordinate_centroid(unique_coords)
-
-def calculate_polygon_area(coords):
-    if len(coords) < 3:
-        return 0.0
-
-    area = 0.0
-    for index, (lon1, lat1) in enumerate(coords):
-        lon2, lat2 = coords[(index + 1) % len(coords)]
-        lon1, lat1, lon2, lat2 = map(math.radians, (lon1, lat1, lon2, lat2))
-        delta_lon = lon2 - lon1
-        if delta_lon > math.pi:
-            delta_lon -= 2 * math.pi
-        elif delta_lon < -math.pi:
-            delta_lon += 2 * math.pi
-        area += delta_lon * (2 + math.sin(lat1) + math.sin(lat2))
-
-    return abs(area) * (6371008.8 ** 2) / 2
-
-def calculate_geometry_view_range(geometries, center_lon, center_lat):
-    max_distance = 0.0
-    center_lat_rad = math.radians(center_lat)
-    earth_radius_meters = 6371008.8
-
-    for geometry in geometries:
-        geometry_max_distance = 0.0
-        for longitude, latitude in geometry.get("coords", []):
-            latitude_rad = math.radians(latitude)
-            delta_lat = latitude_rad - center_lat_rad
-            delta_lon = math.radians((longitude - center_lon + 180) % 360 - 180)
-            haversine = (
-                math.sin(delta_lat / 2) ** 2
-                + math.cos(center_lat_rad) * math.cos(latitude_rad)
-                * math.sin(delta_lon / 2) ** 2
-            )
-            distance = 2 * earth_radius_meters * math.asin(math.sqrt(min(1.0, haversine)))
-            geometry_max_distance = max(geometry_max_distance, distance)
-
-        if geometry.get("type") == "circle":
-            geometry_max_distance += geometry.get("radius_meters", 0.0)
-        max_distance = max(max_distance, geometry_max_distance)
-
-    # Leave enough camera range to show the full extent with a small margin.
-    return max_distance * 2.5
-
-def geometry_fingerprint(alert_id, geom):
-    return (
-        geom["type"],
-        alert_id,
-        geom.get("event_title", ""),
-        geom.get("location_name", ""),
-        tuple(tuple(coord) for coord in geom["coords"]),
-        geom.get("radius_meters") if geom["type"] == "circle" else None,
-    )
 
 def format_cap_timestamp(ts_str):
     if not ts_str:
@@ -664,19 +833,23 @@ def fetch_single_alert(alert_id):
         return alert_id, None
 
 def background_alert_harvester():
-    global ALERT_CACHE, NEW_ALERT_IDS, PREVIOUSLY_SEEN_IDS
+    global ALERT_CACHE, NEW_ALERT_IDS, PREVIOUSLY_SEEN_IDS, next_sync_at, sync_in_progress, sync_generation
     print("[Background Thread] Started alert harvester worker.", flush=True)
     while True:
-        try:
+        if fetching_paused.is_set():
             with sync_state_lock:
-                global next_sync_at
                 next_sync_at = None
+            refresh_requested.wait()
+        refresh_requested.clear()
+
+        with sync_state_lock:
+            next_sync_at = None
+            sync_in_progress = True
+        try:
             print("\n[Background Thread] Syncing with global server...", flush=True)
-            url = f"{API_BASE_URL}/alert/area?min_lat=-90&max_lat=90&min_lon=-180&max_lon=180"
-            r = requests.get(url, timeout=10)
+            active_ids, api_status = fetch_active_alert_ids(load_alert_area_settings())
             
-            if r.status_code == 200:
-                active_ids = set(r.json())
+            if active_ids is not None:
                 print(f"[Background Thread] Server has {len(active_ids)} active alerts.", flush=True)
                 
                 with cache_lock:
@@ -725,14 +898,24 @@ def background_alert_harvester():
                 print(f"[Background Thread] Sync complete. Local database holds {len(ALERT_CACHE)} valid mapped alerts.", flush=True)
                 gc.collect()
             else:
-                print(f"[Background Thread] API error ({r.status_code}), retrying later.", flush=True)
+                print(f"[Background Thread] API error ({api_status}), retrying later.", flush=True)
         except Exception as e:
             print(f"[Background Thread] Error during harvesting: {e}", flush=True)
             
+        refresh_interval_seconds = load_refresh_interval_seconds()
         with sync_state_lock:
-            next_sync_at = time.time() + REFRESH_INTERVAL_SECONDS
-        refresh_requested.wait(REFRESH_INTERVAL_SECONDS)
-        refresh_requested.clear()
+            sync_in_progress = False
+            sync_generation += 1
+            next_sync_at = None if fetching_paused.is_set() else time.time() + refresh_interval_seconds
+        refresh_requested.wait(
+            None if fetching_paused.is_set() else refresh_interval_seconds
+        )
+
+def start_background_services():
+    load_local_disk_cache()
+    worker = threading.Thread(target=background_alert_harvester, daemon=True)
+    worker.start()
+    return worker
 
 @app.route('/')
 def serve_home():
@@ -742,7 +925,7 @@ def serve_home():
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>FPAS KML</title>
+    <title>FPAS Alerts</title>
     <style>
         :root { --ink: #eef4f5; --muted: #91a4a8; --panel: #111b1d; --panel-2: #172427; --line: #2a3b3f; --accent: #43d6bd; }
         * { box-sizing: border-box; }
@@ -757,92 +940,200 @@ def serve_home():
         a:hover, a:focus { background: var(--panel-2); border-color: var(--accent); outline: none; }
         .name { display: block; font-size: 1.1rem; font-weight: 700; margin-bottom: .25rem; }
         .detail { color: var(--muted); font-size: .85rem; }
-        .refresh-bar { align-items: center; background: var(--panel); border: 1px solid var(--line); display: inline-flex; gap: 9px; margin: 1.25rem 0; max-width: 100%; padding: 8px; }
-        .refresh-bar button { background: var(--panel-2); border: 1px solid var(--line); border-radius: 3px; color: var(--ink); cursor: pointer; flex: 0 1 180px; font: inherit; font-weight: 700; min-height: 36px; padding: 7px 10px; }
-        .refresh-bar button:hover { border-color: var(--accent); color: var(--accent); }
-        .refresh-bar button:focus { border-color: var(--accent); outline: 2px solid #43d6bd33; }
-        .refresh-timer { color: var(--muted); font-size: 14px; min-width: 78px; text-align: right; }
+        .fetch-controls { align-items: center; background: var(--panel); border: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 9px; margin: 1.25rem 0; max-width: 100%; padding: 8px; }
+        .fetch-controls button { background: var(--panel-2); border: 1px solid var(--line); border-radius: 3px; color: var(--ink); cursor: pointer; flex: 0 1 150px; font: inherit; font-weight: 700; min-height: 36px; padding: 7px 10px; }
+        .fetch-controls button:hover { border-color: var(--accent); color: var(--accent); }
+        .fetch-controls button:focus { border-color: var(--accent); outline: 2px solid #43d6bd33; }
+        .fetch-controls button:disabled { cursor: wait; opacity: .65; }
+        .fetch-status { color: var(--muted); font-size: 14px; }
         footer { color: var(--muted); font-size: .8rem; margin-top: 2rem; }
-        @media (max-width: 560px) { body { padding: 1.25rem .75rem; } h1 { font-size: 2.25rem; } .intro { font-size: .9rem; margin-bottom: 1.25rem; } .links { grid-template-columns: 1fr; } a { padding: .95rem 1rem; } .name { font-size: 1rem; } .detail { font-size: .8rem; } .refresh-bar { margin: 1rem 0; max-width: 100%; } .refresh-bar button { flex-basis: 150px; } .refresh-timer { font-size: 13px; } }
+        @media (max-width: 560px) { body { padding: 1.25rem .75rem; } h1 { font-size: 2.25rem; } .intro { font-size: .9rem; margin-bottom: 1.25rem; } .links { grid-template-columns: 1fr; } a { padding: .95rem 1rem; } .name { font-size: 1rem; } .detail { font-size: .8rem; } .fetch-controls { margin: 1rem 0; } .fetch-controls button { flex-basis: 130px; } .fetch-status { font-size: 13px; } }
     </style>
 </head>
 <body>
     <main>
         <div class="eyebrow">FOSSWARN / FPAS</div>
-        <h1>FPAS KML</h1>
-        <p class="intro">Local alert tools and feeds hosted by this server.</p>
-        <div class="refresh-bar"><button id="server-refresh" type="button">Refresh server</button><span class="refresh-timer" id="refresh-countdown">Fetching time...</span></div>
+        <h1>FPAS Alerts</h1>
+        <p class="intro">Live alerts hosted by this server.</p>
+        {{ fetch_controls_html|safe }}
         <nav class="links" aria-label="Hosted pages and feeds">
             <a href="{{ url_for('serve_map') }}"><span class="name">Live alert map</span><span class="detail">OpenStreetMap view with filters and alert details</span></a>
+            <a href="{{ url_for('serve_categories') }}"><span class="name">Alert categories</span><span class="detail">Browse current alerts using their event categories</span></a>
             <a href="{{ url_for('visibility_settings') }}"><span class="name">Alert settings</span><span class="detail">Choose visible alerts and manage custom alerts</span></a>
-            <a href="{{ url_for('serve_kml') }}"><span class="name">KML feed</span><span class="detail">Open or add this live feed to ArcGIS Earth</span></a>
+            {% if not desktop_mode %}
             <a href="{{ url_for('serve_alerts_json') }}"><span class="name">JSON feed</span><span class="detail">Machine-readable alert data for integrations</span></a>
+            {% endif %}
         </nav>
         <footer>Map and feeds use the locally harvested FPAS alert cache.</footer>
     </main>
-    <script>
-    let secondsUntilRefresh = 0;
-    let refreshInProgress = false;
-    let syncTimeLoaded = false;
-    async function fetchInitialRefreshTime() {
-        syncTimeLoaded = false;
-        document.querySelector('#refresh-countdown').textContent = 'Fetching time...';
-        try {
-            const response = await fetch('{{ url_for('serve_sync_status') }}', { cache: 'no-store' });
-            if (!response.ok) return;
-            const data = await response.json();
-            if (data.next_sync_at === null) {
-                setTimeout(fetchInitialRefreshTime, 2000);
-                return;
-            }
-            syncTimeLoaded = true;
-            secondsUntilRefresh = data.seconds_until_sync;
-            document.querySelector('#refresh-countdown').textContent = `Next: ${secondsUntilRefresh}s`;
-        } catch (error) {
-            console.error('Unable to read sync status:', error);
-            setTimeout(fetchInitialRefreshTime, 2000);
-        }
-    }
-    async function refreshServer() {
-        if (refreshInProgress) return;
-        refreshInProgress = true;
-        const button = document.querySelector('#server-refresh');
-        button.disabled = true;
-        button.textContent = 'Refreshing...';
-        try {
-            const response = await fetch('{{ url_for('request_server_refresh') }}', { method: 'POST' });
-            if (!response.ok) throw new Error('Refresh request failed');
-        } catch (error) {
-            button.textContent = 'Refresh failed';
-        } finally {
-            button.disabled = false;
-            button.textContent = 'Refresh server';
-            refreshInProgress = false;
-        }
-    }
-    document.querySelector('#server-refresh').addEventListener('click', refreshServer);
-    fetchInitialRefreshTime();
-    setInterval(() => {
-        if (!syncTimeLoaded) return;
-        if (secondsUntilRefresh > 0) {
-            secondsUntilRefresh -= 1;
-            document.querySelector('#refresh-countdown').textContent = `Next: ${secondsUntilRefresh}s`;
-        } else {
-            fetchInitialRefreshTime();
-        }
-    }, 1000);
-    </script>
+    {{ fetch_controls_script|safe }}
 </body>
 </html>
-""")
+""",
+        desktop_mode=DESKTOP_MODE,
+        fetch_controls_html=FETCH_CONTROLS_HTML,
+        fetch_controls_script=FETCH_CONTROLS_SCRIPT,
+    )
+
+@app.route('/categories')
+def serve_categories():
+    alerts_by_category = {}
+    alerts_by_category["New Alerts"] = []
+    alerts_by_category["Uncategorized Alerts"] = []
+    for alert in get_web_alerts():
+        for category in alert["categories"]:
+            alerts_by_category.setdefault(category, []).append(alert)
+
+    categories = [
+        {"name": name, "alerts": alerts_by_category[name]}
+        for name in sorted(alerts_by_category)
+    ]
+    return render_template_string("""
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Alert Categories</title>
+    <style>
+        :root { --ink: #eef4f5; --muted: #91a4a8; --panel: #111b1d; --panel-2: #172427; --line: #2a3b3f; --accent: #43d6bd; }
+        * { box-sizing: border-box; }
+        body { background: #0c1315; color: var(--ink); font-family: "Trebuchet MS", "Segoe UI", sans-serif; margin: 0; padding: 2rem 1rem; user-select: text; -webkit-user-select: text; }
+        main { margin: 0 auto; max-width: 900px; }
+        a { color: var(--accent); text-decoration: none; }
+        a:hover { text-decoration: underline; }
+        .category { background: var(--panel); border: 1px solid var(--line); margin: 1rem 0; padding: 0 1.25rem; }
+        .category, .category * { user-select: text; -webkit-user-select: text; }
+        .category summary { align-items: center; cursor: pointer; display: flex; gap: .65rem; list-style: none; padding: 1rem 0; }
+        .category summary::-webkit-details-marker { display: none; }
+        .category summary::before { border-bottom: 2px solid var(--accent); border-right: 2px solid var(--accent); content: ""; height: 7px; transform: rotate(-45deg); transition: transform .15s ease; width: 7px; }
+        .category[open] summary::before { transform: rotate(45deg); }
+        .category-heading { align-items: baseline; display: flex; flex: 1; flex-wrap: wrap; gap: .75rem; justify-content: space-between; }
+        h1 { margin-bottom: .4rem; }
+        h2 { font-size: 1.15rem; margin: 0; }
+        .muted, .meta { color: var(--muted); }
+        .alert { border-top: 1px solid var(--line); margin-top: .8rem; padding-top: .8rem; }
+        .alert-title { font-weight: 700; }
+        .copy-alert { background: var(--panel-2); border: 1px solid var(--line); border-radius: 3px; color: var(--ink); cursor: pointer; font: inherit; margin-top: .5rem; padding: .35rem .6rem; }
+        .copy-alert:hover, .copy-alert:focus { border-color: var(--accent); color: var(--accent); }
+        .empty { color: var(--muted); padding: 1rem 0; }
+        .fetch-controls { align-items: center; background: var(--panel); border: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 8px; margin: 1rem 0; padding: 8px; }
+        .fetch-controls button { background: var(--panel-2); border: 1px solid var(--line); border-radius: 3px; color: var(--ink); cursor: pointer; font: inherit; font-weight: 700; min-height: 36px; padding: 7px 10px; }
+        .fetch-controls button:hover { border-color: var(--accent); color: var(--accent); }
+        .fetch-controls button:focus { border-color: var(--accent); outline: 2px solid #43d6bd33; }
+        .fetch-status { color: var(--muted); font-size: 14px; }
+    </style>
+</head>
+<body>
+    <main>
+        <a href="{{ url_for('serve_home') }}">&larr; Home</a>
+        <h1>Alerts by category</h1>
+        <p class="muted">Alerts are grouped by their event categories.</p>
+        {{ fetch_controls_html|safe }}
+        {% for category in categories %}
+        <details class="category" open>
+            <summary>
+                <h2>{{ category.name }} <span class="muted">({{ category.alerts|length }})</span></h2>
+            </summary>
+            <p><a href="{{ url_for('serve_map', category=category.name) }}">Show on map</a></p>
+            {% if not category.alerts %}<p class="empty">No alerts in this category.</p>{% endif %}
+            {% for alert in category.alerts %}
+            <article class="alert">
+                <div class="alert-title">{{ alert.event_type }}</div>
+                <div class="meta">{{ alert.severity }} · {{ alert.geometries|map(attribute='location_name')|unique|join(', ') }}</div>
+                {% if show_category_copy_buttons %}
+                <button class="copy-alert" type="button" data-copy-alert>Copy alert text</button>
+                {% endif %}
+            </article>
+            {% endfor %}
+        </details>
+        {% else %}
+        <p class="empty">No visible alerts are available yet.</p>
+        {% endfor %}
+    </main>
+{% if show_category_copy_buttons %}
+<script>
+async function copyTextToClipboard(text) {
+    try {
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            return;
+        }
+    } catch (error) {
+        console.warn('Clipboard API unavailable; trying the compatibility copy method:', error);
+    }
+
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const copied = document.execCommand('copy');
+    textarea.remove();
+    if (!copied) throw new Error('The system clipboard rejected the copy request.');
+}
+
+document.querySelectorAll('[data-copy-alert]').forEach(button => {
+    button.addEventListener('click', async () => {
+        const alert = button.closest('.alert');
+        const text = [...alert.querySelectorAll('.alert-title, .meta')]
+            .map(element => element.textContent.trim())
+            .filter(Boolean)
+            .join('\\n');
+        try {
+            await copyTextToClipboard(text);
+            button.textContent = 'Copied';
+            setTimeout(() => { button.textContent = 'Copy alert text'; }, 1500);
+        } catch (error) {
+            console.error('Unable to copy alert text:', error);
+            button.textContent = 'Copy failed';
+        }
+    });
+});
+</script>
+{% endif %}
+{{ fetch_controls_script|safe }}
+</body>
+</html>
+""", categories=categories, show_category_copy_buttons=load_show_category_copy_buttons(), fetch_controls_html=FETCH_CONTROLS_HTML, fetch_controls_script=FETCH_CONTROLS_SCRIPT)
 
 @app.route('/refresh', methods=['POST'])
 def request_server_refresh():
     global next_sync_at
     with sync_state_lock:
+        if sync_in_progress:
+            return jsonify({"status": "sync_in_progress", "sync_generation": sync_generation})
         next_sync_at = None
-    refresh_requested.set()
-    return jsonify({"status": "refresh_requested"})
+        refresh_requested.set()
+    return jsonify({"status": "refresh_requested", "sync_generation": sync_generation})
+
+def queue_alert_refresh():
+    global next_sync_at
+    with sync_state_lock:
+        if not sync_in_progress:
+            next_sync_at = None
+        refresh_requested.set()
+
+@app.route('/fetch-control', methods=['POST'])
+def set_fetch_paused():
+    global next_sync_at
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("paused"), bool):
+        return jsonify({"error": "A boolean 'paused' value is required."}), 400
+
+    paused = payload["paused"]
+    if paused:
+        fetching_paused.set()
+    else:
+        fetching_paused.clear()
+        refresh_requested.set()
+
+    with sync_state_lock:
+        if not sync_in_progress:
+            next_sync_at = None
+    return jsonify({"status": "paused" if paused else "resumed", "paused": paused})
 
 @app.route('/alerts.json')
 def serve_alerts_json():
@@ -858,12 +1149,17 @@ def serve_alerts_json():
 def serve_sync_status():
     with sync_state_lock:
         server_next_sync_at = next_sync_at
+        server_syncing = sync_in_progress
+        server_sync_generation = sync_generation
     seconds_until_sync = None
     if server_next_sync_at is not None:
         seconds_until_sync = max(0, math.ceil(server_next_sync_at - time.time()))
     return jsonify({
         "next_sync_at": server_next_sync_at,
-        "seconds_until_sync": seconds_until_sync
+        "seconds_until_sync": seconds_until_sync,
+        "paused": fetching_paused.is_set(),
+        "syncing": server_syncing,
+        "sync_generation": server_sync_generation
     })
 
 @app.route('/map')
@@ -891,9 +1187,13 @@ def serve_map():
         .toolbar { display: grid; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
         input, select, button { background: var(--panel-2); border: 1px solid var(--line); border-radius: 3px; color: var(--ink); font: inherit; min-height: 36px; padding: 7px 10px; }
         input:focus, select:focus, button:focus { border-color: var(--accent); outline: 2px solid #43d6bd33; }
-        .toolbar-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+        .toolbar-row { display: grid; grid-template-columns: 1fr; gap: 8px; }
         button { cursor: pointer; font-weight: 700; }
         button:hover { border-color: var(--accent); color: var(--accent); }
+        .fetch-controls { display: grid; gap: 8px; grid-template-columns: 1fr 1fr; }
+        .fetch-controls button { min-width: 0; }
+        .fetch-controls button:disabled { cursor: wait; opacity: .65; }
+        .fetch-status { color: var(--muted); font-size: 11px; grid-column: 1 / -1; }
         .stats { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; padding: 12px 16px 5px; }
         #alert-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 5px 10px 20px; scrollbar-color: var(--accent) var(--panel-2); scrollbar-width: thin; }
         #alert-list::-webkit-scrollbar, .leaflet-popup-content::-webkit-scrollbar { width: 8px; }
@@ -938,11 +1238,11 @@ def serve_map():
         </header>
         <section class="toolbar" aria-label="Map filters">
             <input id="search" type="search" placeholder="Search event or region">
+            <select id="category"><option value="all">All categories</option></select>
             <div class="toolbar-row">
                 <select id="severity"><option value="all">All severities</option><option value="extreme">Extreme</option><option value="severe">Severe</option><option value="moderate">Moderate</option><option value="minor">Minor</option><option value="unknown">Other</option></select>
-                <button id="refresh" type="button">Refresh now</button>
             </div>
-            <div class="refresh-timer" id="map-refresh-countdown">Next refresh: --</div>
+            {{ fetch_controls_html|safe }}
         </section>
         <div class="stats"><span id="count">Loading alerts...</span><span id="updated"></span></div>
         <section id="alert-list" aria-live="polite"></section>
@@ -958,8 +1258,8 @@ const layers = L.layerGroup().addTo(map);
 let alerts = [];
 let hasFitted = false;
 let hasLoadedAlerts = false;
-let secondsUntilMapRefresh = 0;
 let mapRefreshInProgress = false;
+let requestedCategory = new URLSearchParams(location.search).get('category') || 'all';
 
 function severityKey(value) {
     const severity = String(value || '').toLowerCase();
@@ -997,10 +1297,27 @@ function drawAlert(alert, markerPosition, popupContent) {
 function visibleAlerts() {
     const query = document.querySelector('#search').value.toLowerCase().trim();
     const selectedSeverity = document.querySelector('#severity').value;
+    const selectedCategory = document.querySelector('#category').value;
     return alerts.filter(alert => {
         const searchable = `${alert.event_type} ${alert.geometries.map(geometry => geometry.location_name).join(' ')}`.toLowerCase();
-        return (!query || searchable.includes(query)) && (selectedSeverity === 'all' || severityKey(alert.severity) === selectedSeverity);
+        const categoryMatches = selectedCategory === 'all' || (alert.categories || []).includes(selectedCategory);
+        return categoryMatches && (!query || searchable.includes(query)) && (selectedSeverity === 'all' || severityKey(alert.severity) === selectedSeverity);
     });
+}
+function updateCategoryOptions() {
+    const select = document.querySelector('#category');
+    const selected = select.value === 'all' && requestedCategory !== 'all'
+        ? requestedCategory
+        : select.value;
+    const categories = [...new Set([
+        'New Alerts',
+        'Uncategorized Alerts',
+        ...alerts.flatMap(alert => alert.categories || [])
+    ])].sort();
+    select.replaceChildren(new Option('All categories', 'all'));
+    categories.forEach(category => select.add(new Option(category, category)));
+    select.value = categories.includes(selected) ? selected : 'all';
+    requestedCategory = 'all';
 }
 function render() {
     layers.clearLayers();
@@ -1031,21 +1348,18 @@ function render() {
 async function loadAlerts() {
     if (mapRefreshInProgress) return;
     mapRefreshInProgress = true;
-    document.querySelector('#refresh').disabled = true;
-    document.querySelector('#map-refresh-countdown').textContent = 'Refreshing alerts...';
     try {
         const response = await fetch('/alerts.json', { cache: 'no-store' });
         if (!response.ok) throw new Error(`Feed unavailable (${response.status})`);
         const data = await response.json();
         alerts = data.alerts || [];
+        updateCategoryOptions();
         hasLoadedAlerts = true;
-        secondsUntilMapRefresh = 60;
         document.querySelector('#updated').textContent = `Updated ${new Date(data.updated).toLocaleTimeString()}`;
     } catch (error) {
         console.error('Unable to fetch alert feed:', error);
         document.querySelector('#map-status').textContent = hasLoadedAlerts ? 'Refresh failed; showing previous data' : 'Alert feed unavailable';
         document.querySelector('#count').textContent = hasLoadedAlerts ? `${alerts.length} alerts shown` : 'Unable to load alerts';
-        document.querySelector('#refresh').disabled = false;
         mapRefreshInProgress = false;
         return;
     }
@@ -1057,25 +1371,19 @@ async function loadAlerts() {
         document.querySelector('#count').textContent = `${alerts.length} alerts loaded`;
     }
     finally {
-        document.querySelector('#refresh').disabled = false;
         mapRefreshInProgress = false;
-        document.querySelector('#map-refresh-countdown').textContent = `Next refresh: ${secondsUntilMapRefresh}s`;
     }
 }
 document.querySelector('#search').addEventListener('input', render);
+document.querySelector('#category').addEventListener('change', render);
 document.querySelector('#severity').addEventListener('change', render);
-document.querySelector('#refresh').addEventListener('click', loadAlerts);
-setInterval(() => {
-    if (!hasLoadedAlerts || mapRefreshInProgress) return;
-    secondsUntilMapRefresh = Math.max(0, secondsUntilMapRefresh - 1);
-    document.querySelector('#map-refresh-countdown').textContent = `Next refresh: ${secondsUntilMapRefresh}s`;
-    if (secondsUntilMapRefresh === 0) loadAlerts();
-}, 1000);
+window.addEventListener('alerts-server-sync-complete', loadAlerts);
 loadAlerts();
 </script>
+{{ fetch_controls_script|safe }}
 </body>
 </html>
-""")
+""", fetch_controls_html=FETCH_CONTROLS_HTML, fetch_controls_script=FETCH_CONTROLS_SCRIPT)
 
 @app.route('/settings', methods=['GET', 'POST'])
 def visibility_settings():
@@ -1086,7 +1394,7 @@ def visibility_settings():
             try:
                 custom_alerts.append(build_custom_alert(request.form))
                 save_custom_alerts(custom_alerts)
-                return redirect(url_for('visibility_settings', custom_saved='1'))
+                return redirect(url_for('visibility_settings', custom_saved='1', custom_open='1'))
             except ValueError as error:
                 custom_error = str(error)
         elif action == "add_custom_xml":
@@ -1104,14 +1412,66 @@ def visibility_settings():
                     raise ValueError("CAP XML files must be 5 MB or smaller.")
                 custom_alerts.append(build_uploaded_cap_alert(xml_content))
                 save_custom_alerts(custom_alerts)
-                return redirect(url_for('visibility_settings', custom_saved='1'))
+                return redirect(url_for('visibility_settings', custom_saved='1', custom_open='1'))
             except ValueError as error:
                 custom_error = str(error)
         elif action == "set_custom_time_filter":
             save_show_all_custom_alerts(
                 request.form.get("show_all_custom_alerts") == "1"
             )
-            return redirect(url_for('visibility_settings', custom_saved='1'))
+            return redirect(url_for('visibility_settings', custom_saved='1', custom_open='1'))
+        elif action == "set_category_copy_buttons":
+            save_show_category_copy_buttons(
+                request.form.get("show_category_copy_buttons") == "1"
+            )
+            return redirect(url_for('visibility_settings', display_saved='1'))
+        elif action == "set_refresh_interval":
+            try:
+                interval_seconds = int(request.form.get("refresh_interval_seconds", ""))
+            except ValueError:
+                return redirect(url_for('visibility_settings', setting_error='invalid_refresh_interval'))
+            if not MIN_REFRESH_INTERVAL_SECONDS <= interval_seconds <= MAX_REFRESH_INTERVAL_SECONDS:
+                return redirect(url_for('visibility_settings', setting_error='invalid_refresh_interval'))
+            save_refresh_interval_seconds(interval_seconds)
+            queue_alert_refresh()
+            return redirect(url_for('visibility_settings', fetch_saved='1'))
+        elif action == "set_alert_area":
+            area_mode = "radius" if request.form.get("use_radius") == "1" else "area"
+            try:
+                area_settings = load_alert_area_settings()
+                if area_mode == "area":
+                    min_lat = parse_setting_number(request.form, "min_lat", -90.0, 90.0)
+                    max_lat = parse_setting_number(request.form, "max_lat", -90.0, 90.0)
+                    min_lon = parse_setting_number(request.form, "min_lon", -180.0, 180.0)
+                    max_lon = parse_setting_number(request.form, "max_lon", -180.0, 180.0)
+                    if min_lat >= max_lat or min_lon >= max_lon:
+                        raise ValueError("Area minimums must be less than their maximums.")
+                    area_settings.update({
+                        "area_mode": "area",
+                        "min_lat": min_lat,
+                        "max_lat": max_lat,
+                        "min_lon": min_lon,
+                        "max_lon": max_lon,
+                    })
+                else:
+                    area_settings.update({
+                        "area_mode": "radius",
+                        "center_lat": parse_setting_number(
+                            request.form, "center_lat", -90.0, 90.0
+                        ),
+                        "center_lon": parse_setting_number(
+                            request.form, "center_lon", -180.0, 180.0
+                        ),
+                        "radius_km": parse_setting_number(
+                            request.form, "radius_km", 1.0, MAX_ALERT_RADIUS_KM
+                        ),
+                    })
+            except ValueError:
+                return redirect(url_for('visibility_settings', setting_error='invalid_alert_area'))
+
+            save_alert_area_settings(area_settings)
+            queue_alert_refresh()
+            return redirect(url_for('visibility_settings', fetch_saved='1'))
         elif action in {"toggle_custom", "delete_custom"}:
             custom_id = request.form.get("custom_id")
             if action == "delete_custom":
@@ -1121,7 +1481,7 @@ def visibility_settings():
                     if alert.get("id") == custom_id:
                         alert["enabled"] = request.form.get("enabled") == "1"
             save_custom_alerts(custom_alerts)
-            return redirect(url_for('visibility_settings', custom_saved='1'))
+            return redirect(url_for('visibility_settings', custom_saved='1', custom_open='1'))
 
         if action in {"add_custom", "add_custom_xml"} and custom_error:
             pass
@@ -1136,7 +1496,7 @@ def visibility_settings():
             else:
                 invalid_field = "custom_polygon" if "polygon" in custom_error.lower() else "custom_title"
             custom_alerts = sorted(custom_alerts, key=get_alert_start_time, reverse=True)
-            return render_template_string(SETTINGS_TEMPLATE, active_alerts=active_alerts, hidden_ids=load_hidden_alert_ids(), custom_alerts=custom_alerts, get_alert_display_name=get_alert_display_name, custom_error=custom_error, custom_form=request.form.to_dict(), invalid_field=invalid_field, show_all_custom_alerts=load_show_all_custom_alerts())
+            return render_template_string(SETTINGS_TEMPLATE, active_alerts=active_alerts, hidden_ids=load_hidden_alert_ids(), custom_alerts=custom_alerts, get_alert_display_name=get_alert_display_name, custom_error=custom_error, custom_form=request.form.to_dict(), invalid_field=invalid_field, show_all_custom_alerts=load_show_all_custom_alerts(), show_category_copy_buttons=load_show_category_copy_buttons(), refresh_interval_seconds=load_refresh_interval_seconds(), alert_area_settings=load_alert_area_settings())
 
         with cache_lock:
             active_ids = {str(alert_id) for alert_id in ALERT_CACHE}
@@ -1160,7 +1520,10 @@ def visibility_settings():
     return render_template_string(SETTINGS_TEMPLATE,
         active_alerts=active_alerts, hidden_ids=hidden_ids, custom_alerts=custom_alerts,
         get_alert_display_name=get_alert_display_name, custom_error=None, custom_form={}, invalid_field=None,
-        show_all_custom_alerts=load_show_all_custom_alerts())
+        show_all_custom_alerts=load_show_all_custom_alerts(),
+        show_category_copy_buttons=load_show_category_copy_buttons(),
+        refresh_interval_seconds=load_refresh_interval_seconds(),
+        alert_area_settings=load_alert_area_settings())
 
 SETTINGS_TEMPLATE = """
 <!doctype html>
@@ -1168,7 +1531,7 @@ SETTINGS_TEMPLATE = """
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>FPAS KML visibility</title>
+    <title>FPAS alert visibility</title>
     <style>
         :root { --ink: #eef4f5; --muted: #91a4a8; --panel: #111b1d; --panel-2: #172427; --line: #2a3b3f; --accent: #43d6bd; }
         * { box-sizing: border-box; }
@@ -1220,11 +1583,56 @@ SETTINGS_TEMPLATE = """
 </head>
 <body>
     <a class="home-link" href="{{ url_for('serve_home') }}">&larr; Main page</a>
-    <h1>KML alert visibility</h1>
-    <p>Choose which active alerts should appear in the KML file.</p>
+    <h1>Alert visibility</h1>
+    <p>Choose which active alerts should appear in the map and alert feed.</p>
     {% if request.args.get('saved') %}<p class="saved">Visibility settings saved.</p>{% endif %}
     {% if request.args.get('custom_saved') %}<p class="saved">Custom alert settings saved.</p>{% endif %}
+    {% if request.args.get('display_saved') %}<p class="saved">Display settings saved.</p>{% endif %}
+    {% if request.args.get('fetch_saved') %}<p class="saved">Fetch settings saved. Refreshing alerts now.</p>{% endif %}
+    {% if request.args.get('setting_error') == 'invalid_refresh_interval' %}<p class="error">Refresh interval must be a whole number between 30 and 86400 seconds.</p>{% endif %}
+    {% if request.args.get('setting_error') == 'invalid_alert_area' %}<p class="error">Area settings are invalid. Check the coordinate ranges, ensure minimums are below maximums, and use a radius from 1 to 20000 km.</p>{% endif %}
     {% if custom_error %}<p class="error">{{ custom_error }}</p>{% endif %}
+    <form class="custom-form" method="post">
+        <input type="hidden" name="action" value="set_refresh_interval">
+        <label>
+            Alert refresh interval (seconds)
+            <input type="number" name="refresh_interval_seconds" min="30" max="86400" step="1" value="{{ refresh_interval_seconds }}" required>
+        </label>
+        <small class="custom-time-help">The default is 60 seconds. Saving changes triggers a refresh immediately.</small>
+        <button type="submit">Save refresh interval</button>
+    </form>
+    <form class="custom-form" method="post">
+        <input type="hidden" name="action" value="set_alert_area">
+        <label class="custom-option">
+            <input id="use-radius" type="checkbox" name="use_radius" value="1"{% if alert_area_settings.area_mode == 'radius' %} checked{% endif %}>
+            <span>Use radius instead of a rectangular area</span>
+        </label>
+        <div id="area-fields"{% if alert_area_settings.area_mode == 'radius' %} hidden{% endif %}>
+            <div class="custom-grid">
+                <label>Minimum latitude<input type="number" name="min_lat" min="-90" max="90" step="any" value="{{ alert_area_settings.min_lat }}" required></label>
+                <label>Maximum latitude<input type="number" name="max_lat" min="-90" max="90" step="any" value="{{ alert_area_settings.max_lat }}" required></label>
+                <label>Minimum longitude<input type="number" name="min_lon" min="-180" max="180" step="any" value="{{ alert_area_settings.min_lon }}" required></label>
+                <label>Maximum longitude<input type="number" name="max_lon" min="-180" max="180" step="any" value="{{ alert_area_settings.max_lon }}" required></label>
+            </div>
+        </div>
+        <div id="radius-fields"{% if alert_area_settings.area_mode != 'radius' %} hidden{% endif %}>
+            <div class="custom-grid">
+                <label>Center latitude<input type="number" name="center_lat" min="-90" max="90" step="any" value="{{ alert_area_settings.center_lat }}" required></label>
+                <label>Center longitude<input type="number" name="center_lon" min="-180" max="180" step="any" value="{{ alert_area_settings.center_lon }}" required></label>
+                <label>Radius (km)<input type="number" name="radius_km" min="1" max="20000" step="any" value="{{ alert_area_settings.radius_km }}" required></label>
+            </div>
+            <small class="custom-time-help">The alert service accepts rectangular searches only. Radius mode queries the enclosing rectangle, so alerts in its corners may also be included.</small>
+        </div>
+        <button type="submit">Save alert area</button>
+    </form>
+    <form class="custom-form" method="post">
+        <input type="hidden" name="action" value="set_category_copy_buttons">
+        <label class="custom-option">
+            <input type="checkbox" name="show_category_copy_buttons" value="1"{% if show_category_copy_buttons %} checked{% endif %}>
+            <span>Show copy alert buttons on the alert categories page</span>
+        </label>
+        <button type="submit">Save display settings</button>
+    </form>
     <form method="post">
         <details>
             <summary>Active alerts ({{ active_alerts|length }})</summary>
@@ -1242,9 +1650,9 @@ SETTINGS_TEMPLATE = """
         </details>
         <button type="submit">Save visibility settings</button>
     </form>
-    <details class="custom-section">
+    <details class="custom-section"{% if request.args.get('custom_open') or custom_error %} open{% endif %}>
         <summary>Custom alerts ({{ custom_alerts|length }})</summary>
-        <p>Create map/KML-only alerts for testing or demonstrations. They are stored separately from FPAS alerts.</p>
+        <p>Create map-only alerts for testing or demonstrations. They are stored separately from FPAS alerts.</p>
         <form class="custom-form" method="post">
             <input type="hidden" name="action" value="set_custom_time_filter">
             <label class="custom-option">
@@ -1288,8 +1696,17 @@ SETTINGS_TEMPLATE = """
         </div>
         {% else %}<p class="empty">No custom alerts created.</p>{% endfor %}
     </details>
-</body>
 <script>
+const radiusToggle = document.querySelector('#use-radius');
+const areaFields = document.querySelector('#area-fields');
+const radiusFields = document.querySelector('#radius-fields');
+function updateAreaModeFields() {
+    areaFields.hidden = radiusToggle.checked;
+    radiusFields.hidden = !radiusToggle.checked;
+}
+radiusToggle.addEventListener('change', updateAreaModeFields);
+updateAreaModeFields();
+
 document.querySelectorAll('.help-mark').forEach(mark => {
     mark.setAttribute('role', 'button');
     mark.setAttribute('tabindex', '0');
@@ -1306,435 +1723,17 @@ document.querySelectorAll('.help-mark').forEach(mark => {
     });
 });
 </script>
+</body>
 </html>
 """
 
-@app.route('/alerts.kml')
-def serve_kml():
-    hidden_ids = load_hidden_alert_ids()
-    
-    try:
-        importlib.reload(translations)
-    except Exception as reload_error:
-        print(f"Warning: Failed to hot-reload translations.py: {reload_error}", flush=True)
-        
-    kml = simplekml.Kml(name="FOSSWARN Active Alerts")
-    
-    with cache_lock:
-        cached_alerts = sorted(
-            [alert for alert_id, alert in ALERT_CACHE.items() if str(alert_id) not in hidden_ids],
-            key=lambda x: x.get("raw_effective", ""),
-            reverse=True
-        )
-        current_new_ids = set(NEW_ALERT_IDS)
-
-    cached_alerts.extend(get_visible_custom_alerts())
-    cached_alerts.sort(key=lambda alert: alert.get("raw_effective", ""), reverse=True)
-
-    print(f"Request detected, Serving {len(cached_alerts)} visible alerts from local memory.", flush=True)
-        
-    active_categories_and_subs = {} 
-    rendered_polygon_fingerprints = set()
-    geolocated_pin_buckets = {}
-
-    for item in cached_alerts:
-        poly_kml_color, pin_kml_color = get_kml_color_palette(item["severity"])
-        raw_event = str(item.get("event_type", "Alert")).strip()
-        
-        cap_data_url = item.get("source_url") or f"{API_BASE_URL}/alert/{item['id']}"
-        effective_str = item.get("effective", "N/A")
-        expires_str = item.get("expires", "N/A")
-        is_new_alert = item["id"] in current_new_ids
-
-        data_groups = {}
-        for geom in item.get("geometries", []):
-            event_title = geom.get("event_title", raw_event).title()
-            loc_name = geom.get("location_name", "Unknown Location")
-            
-            group_key = (event_title, loc_name)
-            if group_key not in data_groups:
-                data_groups[group_key] = []
-            data_groups[group_key].append(geom)
-
-        for (event_title, loc_name), geoms in data_groups.items():
-            desc_groups = {}
-            for g in geoms:
-                g_lang = g['language'].upper()
-                g_title = g.get('event_title', raw_event).title()
-                g_desc = g.get('description', 'No description available.').strip()
-                g_inst = g.get('instruction', '').strip()
-                
-                if g_desc not in desc_groups:
-                    desc_groups[g_desc] = {
-                        "title": g_title,
-                        "langs": set(),
-                        "instructions": {}, 
-                        "geoms": [],
-                        "links": []
-                    }
-                
-                desc_groups[g_desc]["langs"].add(g_lang)
-                desc_groups[g_desc]["geoms"].append(g)
-                for link in g.get("links", []):
-                    if link not in desc_groups[g_desc]["links"]:
-                        desc_groups[g_desc]["links"].append(link)
-                if g_inst:
-                    if g_inst not in desc_groups[g_desc]["instructions"]:
-                        desc_groups[g_desc]["instructions"][g_inst] = set()
-                    desc_groups[g_desc]["instructions"][g_inst].add(g_lang)
-
-            pins_to_create = []
-
-            for desc_text, info in desc_groups.items():
-                body = f"<p>{desc_text}</p>"
-                
-                if info["instructions"]:
-                    body += "<h4>Instructions:</h4>"
-                    for inst_text, inst_langs in sorted(info["instructions"].items()):
-                        inst_lang_label = "/".join(sorted(list(inst_langs)))
-                        clean_text = inst_text.replace("\n", "<br/>")
-                        body += f"<p><b>({inst_lang_label}):</b> {clean_text}</p>"
-                
-                pins_to_create.append({
-                    "title": info['title'],  
-                    "base_title": info['title'],
-                    "body": body,
-                    "links": info.get("links", []),
-                    "geoms": info["geoms"]
-                })
-
-            for pin_data in pins_to_create:
-                raw_lon, raw_lat = calculate_centroid_from_geometries(pin_data["geoms"])
-                coord_bucket = (round(raw_lon, 5), round(raw_lat, 5))
-                
-                target_subcategory_string = str(pin_data['base_title']).strip()
-                lookup_event = target_subcategory_string.lower()
-                
-                if lookup_event in translations.CATEGORY_MAPPING:
-                    category_name = translations.CATEGORY_MAPPING[lookup_event]
-                else:
-                    base_lookup = raw_event.lower()
-                    if base_lookup in translations.CATEGORY_MAPPING:
-                        category_name = translations.CATEGORY_MAPPING[base_lookup]
-                    else:
-                        category_name = "Uncategorized Alerts"
-                
-                bucket_key = (
-                    coord_bucket,
-                    category_name,
-                    target_subcategory_string,
-                    is_new_alert,
-                )
-                if bucket_key not in geolocated_pin_buckets:
-                    geolocated_pin_buckets[bucket_key] = []
-                    
-                geolocated_pin_buckets[bucket_key].append({
-                    "alert_id": str(item["id"]),
-                    "category": category_name,
-                    "subcategory": target_subcategory_string,
-                    "is_new": is_new_alert,
-                    "title": pin_data['title'],
-                    "loc_name": loc_name,
-                    "severity": str(item.get("severity", "Unknown")).upper(),
-                    "effective": effective_str,
-                    "expires": expires_str,
-                    "body": pin_data['body'],
-                    "links": pin_data.get('links', []),
-                    "url": cap_data_url,
-                    "poly_color": poly_kml_color,
-                    "pin_color": pin_kml_color,
-                    "raw_lon": raw_lon,
-                    "raw_lat": raw_lat,
-                    "geoms": pin_data["geoms"]
-                })
-
-    del cached_alerts
-
-    for stacked_pins in geolocated_pin_buckets.values():
-        lead_pin = stacked_pins[0]
-        if not lead_pin["is_new"]:
-            c_name = lead_pin["category"]
-            s_name = lead_pin["subcategory"]
-            if c_name not in active_categories_and_subs:
-                active_categories_and_subs[c_name] = set()
-            active_categories_and_subs[c_name].add(s_name)
-
-    # Initialize folders
-    new_alerts_folder = kml.newfolder(name="New Alerts")
-    new_subfolders = {}
-    
-    category_folders = {}
-    subcategory_folders = {}
-    
-    # Store unique region names per subfolder for generating folder descriptions
-    folder_region_trackers = {}
-    
-    sorted_active_categories = sorted(list(active_categories_and_subs.keys()))
-    for cat_name in sorted_active_categories:
-        category_folders[cat_name] = kml.newfolder(name=cat_name)
-        
-        sorted_active_subs = sorted(list(active_categories_and_subs[cat_name]))
-        for sub_name in sorted_active_subs:
-            sub_folder_key = (cat_name, sub_name)
-            sub_folder_obj = category_folders[cat_name].newfolder(name=sub_name)
-            subcategory_folders[sub_folder_key] = sub_folder_obj
-            folder_region_trackers[sub_folder_obj] = set()
-
-    polygons_folder = kml.newfolder(name="Polygons")
-    polygon_new_alerts_folder = None
-    polygon_category_folders = {}
-    polygon_subfolders = {}
-    pending_polygons = []
-    pending_pins = []
-    for stacked_pins in geolocated_pin_buckets.values():
-        lead_pin = stacked_pins[0]
-        
-        # Determine target folder hierarchy
-        if lead_pin["is_new"]:
-            new_sub_name = lead_pin["subcategory"]
-            if new_sub_name not in new_subfolders:
-                sub_f = new_alerts_folder.newfolder(name=new_sub_name)
-                new_subfolders[new_sub_name] = sub_f
-                folder_region_trackers[sub_f] = set()
-            target_folder = new_subfolders[new_sub_name]
-        else:
-            target_folder = subcategory_folders[(lead_pin["category"], lead_pin["subcategory"])]
-
-        if lead_pin["is_new"]:
-            polygon_subcategory_key = lead_pin["subcategory"]
-            if polygon_subcategory_key not in polygon_subfolders:
-                if polygon_new_alerts_folder is None:
-                    polygon_new_alerts_folder = polygons_folder.newfolder(name="New Alerts")
-                    folder_region_trackers[polygon_new_alerts_folder] = set()
-                polygon_subfolders[polygon_subcategory_key] = polygon_new_alerts_folder.newfolder(
-                    name=lead_pin["subcategory"]
-                )
-                folder_region_trackers[polygon_subfolders[polygon_subcategory_key]] = set()
-            polygon_target_folder = polygon_subfolders[polygon_subcategory_key]
-        else:
-            polygon_category_key = lead_pin["category"]
-            if polygon_category_key not in polygon_category_folders:
-                polygon_category_folders[polygon_category_key] = polygons_folder.newfolder(
-                    name=lead_pin["category"]
-                )
-                folder_region_trackers[polygon_category_folders[polygon_category_key]] = set()
-            polygon_subcategory_key = (lead_pin["category"], lead_pin["subcategory"])
-            if polygon_subcategory_key not in polygon_subfolders:
-                polygon_subfolders[polygon_subcategory_key] = polygon_category_folders[
-                    polygon_category_key
-                ].newfolder(name=lead_pin["subcategory"])
-                folder_region_trackers[polygon_subfolders[polygon_subcategory_key]] = set()
-            polygon_target_folder = polygon_subfolders[polygon_subcategory_key]
-
-        # Collect regions into the parent subfolder's tracker
-        for p in stacked_pins:
-            if p.get("loc_name"):
-                folder_region_trackers[target_folder].add(p["loc_name"])
-                folder_region_trackers[polygon_target_folder].add(p["loc_name"])
-
-        if len(stacked_pins) > 1:
-            consolidated_title = f"{lead_pin['subcategory']} ({len(stacked_pins)})"
-            balloon_body_pieces = []
-            source_links_by_index = []
-            
-            for idx, p in enumerate(stacked_pins, 1):
-                web_hex = kml_color_to_hex(p['poly_color'])
-                section = f"""
-                <div style="border-left: 4px solid #{web_hex}; padding-left: 8px; margin-bottom: 12px;">
-                    <strong style="font-size:14px;">#{idx}: {p['title']}</strong><br/>
-                    <small><b>Severity:</b> {p['severity']} &nbsp;|&nbsp; <b>Active:</b> {p['effective']} to {p['expires']}</small>
-                    {p['body']}
-                </div>
-                <hr style="border: 0; border-top: 1px dashed #ccc;"/>
-                """
-                balloon_body_pieces.append(section)
-                source_links_by_index.append(
-                    build_sources_html(f"#{idx} ({p['title']})", p["url"], p["body"], p.get("links", []))
-                )
-            
-            popup_content = f"""
-            <h3>{consolidated_title}</h3>
-            <p><b>Region:</b> {lead_pin['loc_name']}</p>
-            <hr/>
-            {"".join(balloon_body_pieces)}
-            <h4 style="margin-top:10px; margin-bottom:5px;">Sources:</h4>
-            <div style="margin-top:0px; padding-left:8px; font-size:11px; color:#555555;">
-                {"".join(source_links_by_index)}
-            </div>
-            """
-        else:
-            consolidated_title = lead_pin['title']
-            popup_content = f"""
-            <h3>{lead_pin['title']}</h3>
-            <p><b>Region:</b> {lead_pin['loc_name']}</p>
-            <p>
-                <b>Severity:</b> {lead_pin['severity']} &nbsp;|&nbsp; 
-                <b>Active:</b> {lead_pin['effective']} to {lead_pin['expires']}
-            </p>
-            <hr/>
-            {lead_pin['body']}
-            <hr/>
-            <h4 style="margin-bottom:5px;">Sources:</h4>
-            <div style="margin-top:0px; padding-left:8px; padding-bottom:15px; font-size:11px; color:#555555;">
-                {build_sources_html(lead_pin['title'], lead_pin['url'], lead_pin['body'], lead_pin.get('links', []))}
-            </div>
-            """
-
-        view_geometries = [
-            geometry
-            for stacked_pin in stacked_pins
-            for geometry in stacked_pin["geoms"]
-        ]
-        view_range = calculate_geometry_view_range(
-            view_geometries,
-            lead_pin["raw_lon"],
-            lead_pin["raw_lat"],
-        )
-        pending_pins.append((
-            target_folder,
-            consolidated_title,
-            popup_content,
-            lead_pin["raw_lon"],
-            lead_pin["raw_lat"],
-            lead_pin["pin_color"],
-            view_range,
-        ))
-        del view_geometries
-
-        for p in stacked_pins:
-            for geom in p["geoms"]:
-                if geom["type"] == "polygon" and len(geom["coords"]) > 1:
-                    geo_fingerprint = geometry_fingerprint(p["alert_id"], geom)
-                    
-                    if geo_fingerprint not in rendered_polygon_fingerprints:
-                        shape_popup = f"""
-                        <h3>{p['title']}</h3>
-                        <p><b>Region:</b> {geom['location_name']}</p>
-                        <p><b>Severity:</b> {p['severity']} &nbsp;|&nbsp; <b>Active:</b> {p['effective']} to {p['expires']}</p>
-                        <hr/>
-                        {p['body']}
-                        <hr/>
-                        <h4 style="margin-bottom:5px;">Sources:</h4>
-                        <div style="margin-top:0px; padding-left:8px; font-size:11px; color:#555555;">
-                            {build_sources_html(p['title'], p['url'], p['body'], p.get('links', []))}
-                        </div>
-                        """
-                        
-                        pending_polygons.append((
-                            polygon_target_folder,
-                            calculate_polygon_area(geom["coords"]),
-                            geom['event_title'].title(),
-                            shape_popup,
-                            geom["coords"],
-                            p['poly_color'],
-                        ))
-                        rendered_polygon_fingerprints.add(geo_fingerprint)
-                        
-                elif geom["type"] == "circle":
-                    lon_c, lat_c = geom["coords"][0]
-                    radius = geom.get("radius_meters", 0.0)
-                    
-                    geo_fingerprint = geometry_fingerprint(p["alert_id"], geom)
-                    if radius > 0 and geo_fingerprint not in rendered_polygon_fingerprints:
-                        deg_radius = radius / 111000.0 
-                        circle_coords = []
-                        
-                        for i in range(37): 
-                            angle = math.radians(i * 10)
-                            p_lon = lon_c + (deg_radius * math.cos(angle)) / math.cos(math.radians(lat_c))
-                            p_lat = lat_c + (deg_radius * math.sin(angle))
-                            circle_coords.append((p_lon, p_lat))
-                            
-                        shape_popup = f"""
-                        <h3>{p['title']}</h3>
-                        <p><b>Region:</b> {geom['location_name']}</p>
-                        <p><b>Severity:</b> {p['severity']} &nbsp;|&nbsp; <b>Active:</b> {p['effective']} to {p['expires']}</p>
-                        <hr/>
-                        {p['body']}
-                        <hr/>
-                        <h4 style="margin-bottom:5px;">Sources:</h4>
-                        <div style="margin-top:0px; padding-left:8px; font-size:11px; color:#555555;">
-                            {build_sources_html(p['title'], p['url'], p['body'], p.get('links', []))}
-                        </div>
-                        """
-                        
-                        pending_polygons.append((
-                            polygon_target_folder,
-                            calculate_polygon_area(circle_coords),
-                            geom['event_title'].title(),
-                            shape_popup,
-                            circle_coords,
-                            p['poly_color'],
-                        ))
-                        rendered_polygon_fingerprints.add(geo_fingerprint)
-
-    del geolocated_pin_buckets
-
-    # Serialize larger polygons first so contained polygons follow them.
-    for target_folder, _, name, description, coords, color in sorted(
-        pending_polygons,
-        key=lambda polygon: polygon[1],
-        reverse=True
-    ):
-        pol = target_folder.newpolygon(name=name, outerboundaryis=coords)
-        pol.description = description
-        pol.style.polystyle.color = color
-        pol.style.linestyle.color = color
-        pol.style.linestyle.width = 3.0
-
-    del pending_polygons
-
-    for target_folder, pin_title, popup_content, raw_lon, raw_lat, pin_color, view_range in pending_pins:
-        pin = target_folder.newpoint(
-            name=pin_title,
-            coords=[(raw_lon, raw_lat, 10)]
-        )
-        pin.visibility = 1
-        pin.altitudemode = simplekml.AltitudeMode.relativetoground
-        pin.description = popup_content
-
-        if view_range > 0:
-            pin.lookat.longitude = raw_lon
-            pin.lookat.latitude = raw_lat
-            pin.lookat.tilt = 0
-            pin.lookat.range = view_range
-
-        pin.style.iconstyle.color = pin_color
-        pin.style.iconstyle.scale = 1.5
-        pin.style.iconstyle.icon.href = url_for('serve_kml_pin_icon', _external=True)
-        pin.style.labelstyle.scale = 0.9
-
-    del pending_pins
-
-    # Populate descriptions for all active subfolders listing affected regions on a single line
-    for folder_obj, regions_set in folder_region_trackers.items():
-        if regions_set:
-            sorted_regions = sorted(list(regions_set))
-            horizontal_region_str = ", ".join([html.escape(r) for r in sorted_regions])
-            folder_obj.description = f"Regions: {horizontal_region_str}"
-
-    output_kml_data = kml.kml(format=False)
-    
-    del kml
-    del category_folders
-    del subcategory_folders
-    del new_subfolders
-    del folder_region_trackers
-    gc.collect()  
-    
-    return Response(output_kml_data, mimetype='application/vnd.google-earth.kml+xml')
-
 if __name__ == "__main__":
     print("[Boot] Initializing system modules...", flush=True)
-    load_local_disk_cache()
+    start_background_services()
     print("[Boot] System baseline ready.\n", flush=True)
     
-    worker = threading.Thread(target=background_alert_harvester, daemon=True)
-    worker.start()
-    
-    print("Starting KML Presenter server on local network...", flush=True)
-    print("(Internal) KML URL: http://localhost:5000/alerts.kml", flush=True)
-    print("(Internal) Page Index: http://localhost:5000/", flush=True)
+    print("Starting FPAS alert server on local network...", flush=True)
+    print("(Internal) Home page: http://localhost:5000/", flush=True)
     try:
         network_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         network_socket.connect(("10.255.255.255", 1))

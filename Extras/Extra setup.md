@@ -1,33 +1,21 @@
-## Extra customization
+## Alert viewer customization
 
-- As a small warning, you will need to adjust these values every time you update the program.
+### Change how often alerts are fetched
 
+1. Open **Alert settings** from the viewer's home page.
+2. Set **Alert refresh interval** in seconds (30 to 86400; default is 60).
+3. Save the setting. The viewer immediately refreshes using the new interval.
 
-### Adjust ArcGIS Earth syncing time
+Very short intervals make more requests to the alert service.
 
-1. Right-click the "FOSS Live Alerts" folder or the added network link.
-2. Click on properties, then the refresh tab in the window that opened.
-3. Change the time-based refresh to be any interval you want. (I'd recommend setting it to `1 minute` for default use.)
-- Keep this in mind if you want to do anything below. When the list refreshes, ArcGIS Earth minimizes the folder, so I would recommend setting it to `Once` then refreshing manually for better tweaking.
-- Also, keep in mind that if your sync time is too low, it will cause syncing issues with ArcGIS Earth & the script because it takes some time for it to refresh fully.
+### Adjust the alert search area
 
+1. Open **Alert settings**.
+2. For a rectangular search, leave **Use radius instead of a rectangular area** unchecked and enter minimum and maximum latitude/longitude.
+3. To search around a point, enable the radius toggle and enter its center coordinates and radius in kilometers.
+4. Save the alert area. The viewer immediately refreshes using the new area.
 
-### Adjust the alert pulling frequency
-
-1. Open `app.py` in a text/code editor.
-2. Search for the line `time.sleep`. (it should be under `def background_alert_harvester():`)
-3. Change the number in the parentheses (`(60)`) to a different number. (Default is 60 seconds)
-- Be careful, if you make the pulling frequency too low, you may get timed out by the FPAS server for requesting data too frequently.
-
-
-### Adjust the alert area
-
-- By default, the script pulls all active alerts globally using a wide boundary bounding box. (default: `min_lat=-90&max_lat=90&min_lon=-180&max_lon=180.`)
-
-1. Open `app.py` in a text/code editor.
-2. Search for `url = f"{API_BASE_URL}/alert/area?min_lat=-90&max_lat=90&min_lon=-180&max_lon=180"`
-3. Use any tool to get the coordinates you want. ([reccomended site](https://www.gps-coordinates.net/))
-4. Change the "min_lat=#", "max_lat=#", "min_lon=#" & "max_lon=#" to the desired values.
+The alert service accepts rectangular bounding-box queries. Radius mode queries the enclosing rectangle, so alerts in its corners may also be included. Coordinates must be within latitude -90 to 90 and longitude -180 to 180; the minimum values must be less than the maximum values.
 
 
 ### How to update translations.py yourself
@@ -43,6 +31,6 @@
 7. Then add a comma (`,`) at the end of the line
 8. Make sure the text is at the same place as all the other text. (Aka press `tab` once at the start of the text if it's not equal to the other text.)
 
-- This will create a folder in ArcGIS Earth that contains any alerts that match that text exactly.
+- This assigns matching alerts to the selected category in the viewer.
 
 - Here's a template you can work off of: `"alert name": "Alert Category",`
