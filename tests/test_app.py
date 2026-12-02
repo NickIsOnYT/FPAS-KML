@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from unittest.mock import patch
 
 import app
@@ -27,6 +28,16 @@ class AlertRegressionTests(unittest.TestCase):
             </area>
         </info>
     </alert>"""
+
+    def test_network_link_files_use_the_kml_namespace(self):
+        namespace = "{http://www.opengis.net/kml/2.2}"
+        workspace = Path(__file__).resolve().parents[1]
+
+        for filename in ("live_alerts.kml", "live_alerts_server.kml"):
+            with self.subTest(filename=filename):
+                root = ET.parse(workspace / filename).getroot()
+                self.assertEqual(root.tag, f"{namespace}kml")
+                self.assertIsNotNone(root.find(f"{namespace}NetworkLink"))
 
     def test_negative_utc_offset_is_converted_before_sorting(self):
         alert = {"raw_effective": "2026-01-01T10:00:00-05:00"}
@@ -94,6 +105,7 @@ class AlertRegressionTests(unittest.TestCase):
         ):
             response = app.app.test_client().get("/alerts.kml")
 
+        self.assertTrue(response.data.startswith(b"<kml "))
         root = ET.fromstring(response.data)
         namespace = {"kml": "http://www.opengis.net/kml/2.2"}
         point = root.find(".//kml:Placemark[kml:Point]", namespace)
@@ -101,6 +113,80 @@ class AlertRegressionTests(unittest.TestCase):
         lookat = point.find("kml:LookAt", namespace)
         self.assertIsNotNone(lookat)
         self.assertGreater(float(lookat.findtext("kml:range", namespaces=namespace)), 100_000)
+        icon_hrefs = [
+            icon.findtext("kml:Icon/kml:href", namespaces=namespace)
+            for icon in root.findall(".//kml:IconStyle", namespace)
+        ]
+        pin_href = next((href for href in icon_hrefs if href.endswith("/kml-pin.png")), "")
+        self.assertRegex(pin_href, r"^https?://.+/kml-pin\.png$")
+        self.assertEqual(root.findall(".//kml:StyleMap", namespace), [])
+
+        icon_response = app.app.test_client().get("/kml-pin.png")
+        self.assertEqual(icon_response.status_code, 200)
+        self.assertEqual(icon_response.mimetype, "image/png")
+        self.assertTrue(icon_response.data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_kml_point_lookat_uses_each_alerts_own_geometry(self):
+        def make_alert(alert_id, event_title, effective, coordinates):
+            return {
+                "id": alert_id,
+                "event_type": event_title,
+                "severity": "Severe",
+                "raw_effective": effective,
+                "effective": effective,
+                "expires": "2026-01-03 00:00",
+                "geometries": [{
+                    "type": "polygon",
+                    "language": "en-US",
+                    "event_title": event_title,
+                    "location_name": event_title,
+                    "description": "Test description",
+                    "instruction": "",
+                    "links": [],
+                    "coords": coordinates,
+                }],
+            }
+
+        alerts = {
+            "small": make_alert(
+                "small",
+                "Small test area",
+                "2026-01-02T00:00:00Z",
+                [(-75.0, 40.0), (-74.99, 40.0), (-75.0, 40.01)],
+            ),
+            "large": make_alert(
+                "large",
+                "Large test area",
+                "2026-01-01T00:00:00Z",
+                [(-80.0, 35.0), (-70.0, 35.0), (-70.0, 45.0), (-80.0, 35.0)],
+            ),
+        }
+
+        with (
+            patch.dict(app.ALERT_CACHE, alerts, clear=True),
+            patch.object(app, "NEW_ALERT_IDS", set()),
+            patch.object(app, "load_hidden_alert_ids", return_value=set()),
+            patch.object(app, "load_custom_alerts", return_value=[]),
+        ):
+            response = app.app.test_client().get("/alerts.kml")
+
+        root = ET.fromstring(response.data)
+        namespace = {"kml": "http://www.opengis.net/kml/2.2"}
+        ranges_by_name = {}
+        for placemark in root.findall(".//kml:Placemark", namespace):
+            point = placemark.find("kml:Point", namespace)
+            if point is None:
+                continue
+            name = placemark.findtext("kml:name", namespaces=namespace)
+            ranges_by_name[name] = float(
+                placemark.findtext("kml:LookAt/kml:range", namespaces=namespace)
+            )
+
+        self.assertEqual(set(ranges_by_name), {"Small Test Area", "Large Test Area"})
+        self.assertGreater(
+            ranges_by_name["Large Test Area"],
+            ranges_by_name["Small Test Area"] * 100,
+        )
 
     def test_cap_xml_upload_adds_mappable_custom_alert(self):
         saved_alerts = []
@@ -160,6 +246,55 @@ class AlertRegressionTests(unittest.TestCase):
                     self.assertIn(error_message, response.data)
 
         save_custom_alerts.assert_not_called()
+
+    def test_cap_parser_normalizes_unambiguous_longitude_latitude_pairs(self):
+        xml_content = self.CAP_XML.replace(
+            b"40,-75 40,-74 41,-74 40,-75",
+            b"-120,40 -119,40 -119,41 -120,40",
+        )
+
+        alert = app.parse_cap_alert_xml(xml_content)
+
+        self.assertEqual(
+            alert["geometries"][0]["coords"],
+            [(-120.0, 40.0), (-119.0, 40.0), (-119.0, 41.0), (-120.0, 40.0)],
+        )
+
+    def test_cap_parser_clamps_minor_dateline_overruns_and_keeps_kml_geometries(self):
+        xml_content = self.CAP_XML.replace(
+            b"40,-75 40,-74 41,-74 40,-75",
+            b"51.8585,180.0023 51.9144,179.7417 50.4895,180.0100 51.8585,180.0023",
+        )
+        alert = app.parse_cap_alert_xml(xml_content)
+        alert["effective"] = "2026-01-01 00:00"
+        alert["expires"] = "2026-01-02 00:00"
+        self.assertEqual(
+            alert["geometries"][0]["coords"],
+            [(180.0, 51.8585), (179.7417, 51.9144), (180.0, 50.4895), (180.0, 51.8585)],
+        )
+        self.assertEqual(app.parse_cap_lat_lon_pair("60.4510,-180.0110"), (-180.0, 60.451))
+        with self.assertRaises(ValueError):
+            app.parse_cap_lat_lon_pair("51.8585,180.1")
+
+        with (
+            patch.dict(app.ALERT_CACHE, {alert["id"]: alert}, clear=True),
+            patch.object(app, "NEW_ALERT_IDS", set()),
+            patch.object(app, "load_hidden_alert_ids", return_value=set()),
+            patch.object(app, "load_custom_alerts", return_value=[]),
+        ):
+            response = app.app.test_client().get("/alerts.kml")
+
+        root = ET.fromstring(response.data)
+        namespace = {"kml": "http://www.opengis.net/kml/2.2"}
+        self.assertEqual(len(root.findall(".//kml:Placemark[kml:Polygon]", namespace)), 1)
+        self.assertEqual(len(root.findall(".//kml:Placemark[kml:Point]", namespace)), 1)
+        for coordinate_text in root.findall(".//kml:coordinates", namespace):
+            for coordinate in coordinate_text.text.split():
+                longitude, latitude, *_ = map(float, coordinate.split(","))
+                self.assertGreaterEqual(longitude, -180)
+                self.assertLessEqual(longitude, 180)
+                self.assertGreaterEqual(latitude, -90)
+                self.assertLessEqual(latitude, 90)
 
     def test_custom_alert_time_toggle_preserves_all_by_default_and_filters_when_disabled(self):
         custom_alerts = [
@@ -264,7 +399,7 @@ class AlertRegressionTests(unittest.TestCase):
             )
             for point in points
         ]
-        self.assertEqual(point_names, ["active"])
+        self.assertEqual(point_names, ["Active"])
 
     def test_custom_alert_time_toggle_is_saved_without_overwriting_hidden_ids(self):
         with tempfile.TemporaryDirectory() as settings_dir:

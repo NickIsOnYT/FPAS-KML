@@ -15,6 +15,8 @@ import re         # Detect links in alert text
 import html       # Escape popup link content safely
 import uuid
 import socket
+import struct
+import zlib
 from datetime import datetime, timezone
 
 import translations
@@ -39,6 +41,7 @@ settings_lock = threading.Lock()
 refresh_requested = threading.Event()
 REFRESH_INTERVAL_SECONDS = 60
 MAX_CAP_XML_UPLOAD_BYTES = 5 * 1024 * 1024
+CAP_LONGITUDE_TOLERANCE = 0.02
 sync_state_lock = threading.Lock()
 next_sync_at = time.time() + REFRESH_INTERVAL_SECONDS
 
@@ -140,6 +143,21 @@ def build_custom_alert(form):
         "geometries": [geometry]
     }
 
+def parse_cap_lat_lon_pair(coordinate_pair):
+    parts = coordinate_pair.split(',')
+    if len(parts) != 2:
+        raise ValueError("The CAP alert contains invalid coordinates.")
+    try:
+        first, second = map(float, parts)
+    except ValueError as error:
+        raise ValueError("The CAP alert contains invalid coordinates.") from error
+
+    if -90 <= first <= 90 and -180 - CAP_LONGITUDE_TOLERANCE <= second <= 180 + CAP_LONGITUDE_TOLERANCE:
+        return min(180.0, max(-180.0, second)), first
+    if -90 <= second <= 90 and -180 - CAP_LONGITUDE_TOLERANCE <= first <= 180 + CAP_LONGITUDE_TOLERANCE:
+        return min(180.0, max(-180.0, first)), second
+    raise ValueError("The CAP alert contains coordinates outside valid ranges.")
+
 def parse_cap_alert_xml(xml_content):
     try:
         root = ET.fromstring(xml_content)
@@ -206,16 +224,12 @@ def parse_cap_alert_xml(xml_content):
                     continue
                 polygon_coords = []
                 for pair in polygon_node.text.split():
-                    parts = pair.split(',')
-                    if len(parts) != 2:
-                        raise ValueError("The CAP alert contains invalid polygon coordinates.")
                     try:
-                        latitude, longitude = map(float, parts)
+                        polygon_coords.append(parse_cap_lat_lon_pair(pair))
                     except ValueError as error:
-                        raise ValueError("The CAP alert contains invalid polygon coordinates.") from error
-                    if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
-                        raise ValueError("The CAP alert contains coordinates outside valid ranges.")
-                    polygon_coords.append((longitude, latitude))
+                        raise ValueError(
+                            f"The CAP alert contains invalid polygon coordinates: {pair}."
+                        ) from error
                 if len(polygon_coords) < 3:
                     raise ValueError("A CAP polygon needs at least three coordinate pairs.")
                 geometries.append({
@@ -235,19 +249,12 @@ def parse_cap_alert_xml(xml_content):
                 parts = circle_node.text.strip().split()
                 if len(parts) < 2:
                     raise ValueError("The CAP alert contains an invalid circle.")
-                coordinate_parts = parts[0].split(',')
-                if len(coordinate_parts) != 2:
-                    raise ValueError("The CAP alert contains an invalid circle.")
                 try:
-                    latitude, longitude = map(float, coordinate_parts)
+                    longitude, latitude = parse_cap_lat_lon_pair(parts[0])
                     radius_meters = float(parts[1])
                 except ValueError as error:
                     raise ValueError("The CAP alert contains an invalid circle.") from error
-                if (
-                    not -90 <= latitude <= 90
-                    or not -180 <= longitude <= 180
-                    or radius_meters < 0
-                ):
+                if radius_meters < 0:
                     raise ValueError("The CAP alert contains a circle outside valid ranges.")
                 geometries.append({
                     "type": "circle",
@@ -474,6 +481,39 @@ def get_kml_color_palette(severity):
         pin_color  = 'ffffffff'  # Pure White (#FFFFFF)
     return poly_color, pin_color
 
+def build_kml_pin_icon():
+    width, height = 48, 64
+    image_rows = []
+    for y in range(height):
+        row = bytearray([0])
+        for x in range(width):
+            in_head = (x - 24) ** 2 + (y - 22) ** 2 <= 15 ** 2
+            in_tip = y >= 24 and abs(x - 24) <= (61 - y) * 0.43
+            row.extend((255, 255, 255, 255) if in_head or in_tip else (0, 0, 0, 0))
+        image_rows.append(row)
+
+    def png_chunk(chunk_type, data):
+        return (
+            struct.pack(">I", len(data))
+            + chunk_type
+            + data
+            + struct.pack(">I", zlib.crc32(chunk_type + data) & 0xFFFFFFFF)
+        )
+
+    image_data = zlib.compress(b"".join(image_rows))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+        + png_chunk(b"IDAT", image_data)
+        + png_chunk(b"IEND", b"")
+    )
+
+KML_PIN_ICON = build_kml_pin_icon()
+
+@app.route('/kml-pin.png')
+def serve_kml_pin_icon():
+    return Response(KML_PIN_ICON, mimetype='image/png')
+
 def kml_color_to_hex(kml_color_str):
     """Converts a KML color string (aabbggrr) to a standard CSS hex string (rrggbb)."""
     if len(kml_color_str) == 8:
@@ -553,9 +593,6 @@ def geometry_fingerprint(alert_id, geom):
         tuple(tuple(coord) for coord in geom["coords"]),
         geom.get("radius_meters") if geom["type"] == "circle" else None,
     )
-
-def stable_kml_id(feature_type, identity):
-    return f"{feature_type}_{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}"
 
 def format_cap_timestamp(ts_str):
     if not ts_str:
@@ -1411,6 +1448,8 @@ def serve_kml():
                     "geoms": pin_data["geoms"]
                 })
 
+    del cached_alerts
+
     for stacked_pins in geolocated_pin_buckets.values():
         lead_pin = stacked_pins[0]
         if not lead_pin["is_new"]:
@@ -1447,7 +1486,6 @@ def serve_kml():
     polygon_subfolders = {}
     pending_polygons = []
     pending_pins = []
-    stable_placemark_ids = {}
     for stacked_pins in geolocated_pin_buckets.values():
         lead_pin = stacked_pins[0]
         
@@ -1542,13 +1580,30 @@ def serve_kml():
             </div>
             """
 
-        pin_identity = ",".join(sorted({p["alert_id"] for p in stacked_pins}))
-        pending_pins.append((target_folder, consolidated_title, popup_content, lead_pin, pin_identity))
+        view_geometries = [
+            geometry
+            for stacked_pin in stacked_pins
+            for geometry in stacked_pin["geoms"]
+        ]
+        view_range = calculate_geometry_view_range(
+            view_geometries,
+            lead_pin["raw_lon"],
+            lead_pin["raw_lat"],
+        )
+        pending_pins.append((
+            target_folder,
+            consolidated_title,
+            popup_content,
+            lead_pin["raw_lon"],
+            lead_pin["raw_lat"],
+            lead_pin["pin_color"],
+            view_range,
+        ))
+        del view_geometries
 
         for p in stacked_pins:
             for geom in p["geoms"]:
                 if geom["type"] == "polygon" and len(geom["coords"]) > 1:
-                    polygon_coords = tuple(tuple(coord) for coord in geom["coords"])
                     geo_fingerprint = geometry_fingerprint(p["alert_id"], geom)
                     
                     if geo_fingerprint not in rendered_polygon_fingerprints:
@@ -1572,8 +1627,6 @@ def serve_kml():
                             shape_popup,
                             geom["coords"],
                             p['poly_color'],
-                            f"polygon:{p['alert_id']}:{geom.get('event_title', '')}:"
-                            f"{geom.get('location_name', '')}:{polygon_coords}",
                         ))
                         rendered_polygon_fingerprints.add(geo_fingerprint)
                         
@@ -1612,66 +1665,46 @@ def serve_kml():
                             shape_popup,
                             circle_coords,
                             p['poly_color'],
-                            f"circle:{p['alert_id']}:{geom.get('event_title', '')}:"
-                            f"{geom.get('location_name', '')}:{geom['coords']}:{radius}",
                         ))
                         rendered_polygon_fingerprints.add(geo_fingerprint)
 
+    del geolocated_pin_buckets
+
     # Serialize larger polygons first so contained polygons follow them.
-    for target_folder, _, name, description, coords, color, identity in sorted(
+    for target_folder, _, name, description, coords, color in sorted(
         pending_polygons,
         key=lambda polygon: polygon[1],
         reverse=True
     ):
         pol = target_folder.newpolygon(name=name, outerboundaryis=coords)
-        stable_placemark_ids[pol.id] = stable_kml_id("polygon", identity)
         pol.description = description
         pol.style.polystyle.color = color
         pol.style.linestyle.color = color
         pol.style.linestyle.width = 3.0
 
-    for target_folder, pin_title, popup_content, lead_pin, pin_identity in pending_pins:
+    del pending_polygons
+
+    for target_folder, pin_title, popup_content, raw_lon, raw_lat, pin_color, view_range in pending_pins:
         pin = target_folder.newpoint(
             name=pin_title,
-            coords=[(lead_pin['raw_lon'], lead_pin['raw_lat'], 10)]
-        )
-        stable_placemark_ids[pin.id] = stable_kml_id(
-            "pin",
-            f"{pin_identity}:{lead_pin['raw_lon']:.5f}:{lead_pin['raw_lat']:.5f}",
+            coords=[(raw_lon, raw_lat, 10)]
         )
         pin.visibility = 1
         pin.altitudemode = simplekml.AltitudeMode.relativetoground
         pin.description = popup_content
 
-        view_geometries = [
-            geometry
-            for stacked_pin in stacked_pins
-            for geometry in stacked_pin["geoms"]
-        ]
-        view_range = calculate_geometry_view_range(
-            view_geometries,
-            lead_pin["raw_lon"],
-            lead_pin["raw_lat"],
-        )
         if view_range > 0:
-            pin.lookat.longitude = lead_pin["raw_lon"]
-            pin.lookat.latitude = lead_pin["raw_lat"]
+            pin.lookat.longitude = raw_lon
+            pin.lookat.latitude = raw_lat
             pin.lookat.tilt = 0
             pin.lookat.range = view_range
 
-        style_map = simplekml.StyleMap()
+        pin.style.iconstyle.color = pin_color
+        pin.style.iconstyle.scale = 1.5
+        pin.style.iconstyle.icon.href = url_for('serve_kml_pin_icon', _external=True)
+        pin.style.labelstyle.scale = 0.9
 
-        style_map.normalstyle.iconstyle.color = lead_pin['pin_color']
-        style_map.normalstyle.iconstyle.scale = 1.5
-        style_map.normalstyle.iconstyle.icon.href = 'http://maps.google.com/mapfiles/kml/pushpin/wht-pushpin.png'
-        style_map.normalstyle.labelstyle.scale = 0.9
-
-        style_map.highlightstyle.iconstyle.color = lead_pin['pin_color']
-        style_map.highlightstyle.iconstyle.scale = 1.9
-        style_map.highlightstyle.iconstyle.icon.href = 'http://maps.google.com/mapfiles/kml/pushpin/wht-pushpin.png'
-        style_map.highlightstyle.labelstyle.scale = 1.0
-
-        pin.stylemap = style_map
+    del pending_pins
 
     # Populate descriptions for all active subfolders listing affected regions on a single line
     for folder_obj, regions_set in folder_region_trackers.items():
@@ -1680,26 +1713,13 @@ def serve_kml():
             horizontal_region_str = ", ".join([html.escape(r) for r in sorted_regions])
             folder_obj.description = f"Regions: {horizontal_region_str}"
 
-    output_kml_data = kml.kml()
-    output_kml_data = re.sub(
-        r'(<Placemark\b[^>]*\bid=")([^"]+)(")',
-        lambda match: (
-            f"{match.group(1)}"
-            f"{stable_placemark_ids.get(match.group(2), match.group(2))}"
-            f"{match.group(3)}"
-        ),
-        output_kml_data,
-    )
-    del stable_placemark_ids
+    output_kml_data = kml.kml(format=False)
     
     del kml
     del category_folders
     del subcategory_folders
     del new_subfolders
     del folder_region_trackers
-    del geolocated_pin_buckets
-    del pending_pins
-    del pending_polygons
     gc.collect()  
     
     return Response(output_kml_data, mimetype='application/vnd.google-earth.kml+xml')
