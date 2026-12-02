@@ -328,6 +328,38 @@ def parse_setting_number(form, name, minimum, maximum):
         raise ValueError(f"{name} is outside its allowed range.")
     return value
 
+def parse_alert_area_settings(form):
+    area_settings = load_alert_area_settings()
+    area_mode = "radius" if form.get("use_radius") == "1" else "area"
+    if area_mode == "area":
+        min_lat = parse_setting_number(form, "min_lat", -90.0, 90.0)
+        max_lat = parse_setting_number(form, "max_lat", -90.0, 90.0)
+        min_lon = parse_setting_number(form, "min_lon", -180.0, 180.0)
+        max_lon = parse_setting_number(form, "max_lon", -180.0, 180.0)
+        if min_lat >= max_lat or min_lon >= max_lon:
+            raise ValueError("Area minimums must be less than their maximums.")
+        area_settings.update({
+            "area_mode": "area",
+            "min_lat": min_lat,
+            "max_lat": max_lat,
+            "min_lon": min_lon,
+            "max_lon": max_lon,
+        })
+    else:
+        area_settings.update({
+            "area_mode": "radius",
+            "center_lat": parse_setting_number(
+                form, "center_lat", -90.0, 90.0
+            ),
+            "center_lon": parse_setting_number(
+                form, "center_lon", -180.0, 180.0
+            ),
+            "radius_km": parse_setting_number(
+                form, "radius_km", 1.0, MAX_ALERT_RADIUS_KM
+            ),
+        })
+    return area_settings
+
 def update_visibility_settings(**updates):
     temporary_path = f"{VISIBILITY_SETTINGS_PATH}.tmp"
     with settings_lock:
@@ -1176,31 +1208,34 @@ def serve_map():
         :root { --ink: #eef4f5; --muted: #91a4a8; --panel: #111b1d; --panel-2: #172427; --line: #2a3b3f; --accent: #43d6bd; }
         * { box-sizing: border-box; }
         html, body { height: 100%; margin: 0; background: #0c1315; color: var(--ink); font-family: "Trebuchet MS", "Segoe UI", sans-serif; }
-        .app { display: grid; grid-template-columns: minmax(300px, 370px) 1fr; height: 100%; min-height: 0; }
+        .app { display: grid; grid-template-columns: minmax(270px, 330px) 1fr; height: 100%; min-height: 0; }
         aside { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; z-index: 500; }
-        header { padding: 22px 22px 16px; border-bottom: 1px solid var(--line); }
-        .home-link { color: var(--accent); display: inline-block; font-size: 11px; font-weight: 700; margin-bottom: 12px; text-decoration: none; }
+        header { padding: 14px 16px 10px; border-bottom: 1px solid var(--line); }
+        .home-link { color: var(--accent); display: inline-block; font-size: 11px; font-weight: 700; margin-bottom: 7px; text-decoration: none; }
         .home-link:hover { text-decoration: underline; }
-        .eyebrow { color: var(--accent); font-size: 11px; font-weight: 700; letter-spacing: .16em; text-transform: uppercase; }
-        h1 { font-size: 25px; letter-spacing: .01em; margin: 5px 0 3px; }
-        .subtitle { color: var(--muted); font-size: 13px; margin: 0; }
-        .toolbar { display: grid; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
-        input, select, button { background: var(--panel-2); border: 1px solid var(--line); border-radius: 3px; color: var(--ink); font: inherit; min-height: 36px; padding: 7px 10px; }
+        h1 { font-size: 22px; letter-spacing: .01em; margin: 3px 0 0; }
+        .filters-toggle { align-items: center; display: flex; justify-content: space-between; margin: 9px 12px 0; min-height: 34px; text-align: left; }
+        .filters-toggle::after { content: "+"; font-size: 17px; }
+        .filters-toggle[aria-expanded="true"]::after { content: "-"; }
+        .toolbar { display: grid; gap: 7px; padding: 9px 14px 11px; }
+        .toolbar[hidden] { display: none; }
+        input, select, button { background: var(--panel-2); border: 1px solid var(--line); border-radius: 3px; color: var(--ink); font: inherit; min-height: 34px; padding: 6px 9px; }
         input:focus, select:focus, button:focus { border-color: var(--accent); outline: 2px solid #43d6bd33; }
-        .toolbar-row { display: grid; grid-template-columns: 1fr; gap: 8px; }
+        .toolbar-row { display: grid; grid-template-columns: 1fr; gap: 7px; }
         button { cursor: pointer; font-weight: 700; }
         button:hover { border-color: var(--accent); color: var(--accent); }
+        .fetch-toolbar { padding: 0 14px 8px; }
         .fetch-controls { display: grid; gap: 8px; grid-template-columns: 1fr 1fr; }
         .fetch-controls button { min-width: 0; }
         .fetch-controls button:disabled { cursor: wait; opacity: .65; }
         .fetch-status { color: var(--muted); font-size: 11px; grid-column: 1 / -1; }
-        .stats { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; padding: 12px 16px 5px; }
+        .stats { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; padding: 8px 14px 4px; }
         #alert-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 5px 10px 20px; scrollbar-color: var(--accent) var(--panel-2); scrollbar-width: thin; }
         #alert-list::-webkit-scrollbar, .leaflet-popup-content::-webkit-scrollbar { width: 8px; }
         #alert-list::-webkit-scrollbar-track, .leaflet-popup-content::-webkit-scrollbar-track { background: var(--panel-2); border-radius: 4px; }
         #alert-list::-webkit-scrollbar-thumb, .leaflet-popup-content::-webkit-scrollbar-thumb { background: #347f76; border: 2px solid var(--panel-2); border-radius: 4px; }
         #alert-list::-webkit-scrollbar-thumb:hover, .leaflet-popup-content::-webkit-scrollbar-thumb:hover { background: var(--accent); }
-        .alert-row { border-left: 4px solid var(--severity); border-bottom: 1px solid var(--line); cursor: pointer; padding: 12px 10px 11px; transition: background .15s ease; }
+        .alert-row { border-left: 4px solid var(--severity); border-bottom: 1px solid var(--line); cursor: pointer; padding: 10px 9px 9px; transition: background .15s ease; }
         .alert-row:hover, .alert-row.active { background: #1b2a2d; }
         .alert-title { font-size: 14px; font-weight: 700; line-height: 1.3; }
         .new-label { background: var(--accent); color: #0c1315; display: inline-block; font-size: 9px; font-weight: 800; letter-spacing: .1em; margin-left: 7px; padding: 2px 5px; vertical-align: 2px; }
@@ -1232,18 +1267,17 @@ def serve_map():
     <aside>
         <header>
             <a class="home-link" href="{{ url_for('serve_home') }}">&larr; Main page</a>
-            <div class="eyebrow">FOSSWARN / FPAS</div>
             <h1>Live alert map</h1>
-            <p class="subtitle">Active alerts from the global CAP feed</p>
         </header>
-        <section class="toolbar" aria-label="Map filters">
+        <button id="filters-toggle" class="filters-toggle" type="button" aria-expanded="true" aria-controls="map-filters">Hide search &amp; filters</button>
+        <section id="map-filters" class="toolbar" aria-label="Map search and filters">
             <input id="search" type="search" placeholder="Search event or region">
             <select id="category"><option value="all">All categories</option></select>
             <div class="toolbar-row">
                 <select id="severity"><option value="all">All severities</option><option value="extreme">Extreme</option><option value="severe">Severe</option><option value="moderate">Moderate</option><option value="minor">Minor</option><option value="unknown">Other</option></select>
             </div>
-            {{ fetch_controls_html|safe }}
         </section>
+        <div class="fetch-toolbar">{{ fetch_controls_html|safe }}</div>
         <div class="stats"><span id="count">Loading alerts...</span><span id="updated"></span></div>
         <section id="alert-list" aria-live="polite"></section>
     </aside>
@@ -1377,6 +1411,14 @@ async function loadAlerts() {
 document.querySelector('#search').addEventListener('input', render);
 document.querySelector('#category').addEventListener('change', render);
 document.querySelector('#severity').addEventListener('change', render);
+const filtersToggle = document.querySelector('#filters-toggle');
+const mapFilters = document.querySelector('#map-filters');
+filtersToggle.addEventListener('click', () => {
+    const expanded = filtersToggle.getAttribute('aria-expanded') === 'true';
+    filtersToggle.setAttribute('aria-expanded', String(!expanded));
+    mapFilters.hidden = expanded;
+    filtersToggle.textContent = expanded ? 'Show search & filters' : 'Hide search & filters';
+});
 window.addEventListener('alerts-server-sync-complete', loadAlerts);
 loadAlerts();
 </script>
@@ -1390,7 +1432,61 @@ def visibility_settings():
     if request.method == 'POST':
         custom_alerts = load_custom_alerts()
         action = request.form.get("action")
-        if action == "add_custom":
+        if action == "save_all_settings":
+            try:
+                interval_seconds = int(request.form.get("refresh_interval_seconds", ""))
+            except ValueError:
+                return redirect(url_for(
+                    'visibility_settings',
+                    setting_error='invalid_refresh_interval',
+                ))
+            if not MIN_REFRESH_INTERVAL_SECONDS <= interval_seconds <= MAX_REFRESH_INTERVAL_SECONDS:
+                return redirect(url_for(
+                    'visibility_settings',
+                    setting_error='invalid_refresh_interval',
+                ))
+            try:
+                area_settings = parse_alert_area_settings(request.form)
+            except ValueError:
+                return redirect(url_for(
+                    'visibility_settings',
+                    setting_error='invalid_alert_area',
+                ))
+
+            with cache_lock:
+                active_ids = {str(alert_id) for alert_id in ALERT_CACHE}
+            selected_ids = set(request.form.getlist('visible_alert_ids'))
+            hidden_ids = load_hidden_alert_ids()
+            hidden_ids.difference_update(active_ids)
+            hidden_ids.update(active_ids - selected_ids)
+
+            fetch_settings_changed = (
+                interval_seconds != load_refresh_interval_seconds()
+                or area_settings != load_alert_area_settings()
+            )
+            updates = {
+                "hidden_alert_ids": sorted(hidden_ids),
+                "refresh_interval_seconds": interval_seconds,
+                "show_all_custom_alerts": (
+                    request.form.get("show_all_custom_alerts") == "1"
+                ),
+                "show_category_copy_buttons": (
+                    request.form.get("show_category_copy_buttons") == "1"
+                ),
+            }
+            updates.update({
+                f"alert_{key}": value
+                for key, value in area_settings.items()
+            })
+            update_visibility_settings(**updates)
+            if fetch_settings_changed:
+                queue_alert_refresh()
+
+            redirect_args = {"all_saved": "1"}
+            if fetch_settings_changed:
+                redirect_args["fetch_saved"] = "1"
+            return redirect(url_for('visibility_settings', **redirect_args))
+        elif action == "add_custom":
             try:
                 custom_alerts.append(build_custom_alert(request.form))
                 save_custom_alerts(custom_alerts)
@@ -1436,36 +1532,8 @@ def visibility_settings():
             queue_alert_refresh()
             return redirect(url_for('visibility_settings', fetch_saved='1'))
         elif action == "set_alert_area":
-            area_mode = "radius" if request.form.get("use_radius") == "1" else "area"
             try:
-                area_settings = load_alert_area_settings()
-                if area_mode == "area":
-                    min_lat = parse_setting_number(request.form, "min_lat", -90.0, 90.0)
-                    max_lat = parse_setting_number(request.form, "max_lat", -90.0, 90.0)
-                    min_lon = parse_setting_number(request.form, "min_lon", -180.0, 180.0)
-                    max_lon = parse_setting_number(request.form, "max_lon", -180.0, 180.0)
-                    if min_lat >= max_lat or min_lon >= max_lon:
-                        raise ValueError("Area minimums must be less than their maximums.")
-                    area_settings.update({
-                        "area_mode": "area",
-                        "min_lat": min_lat,
-                        "max_lat": max_lat,
-                        "min_lon": min_lon,
-                        "max_lon": max_lon,
-                    })
-                else:
-                    area_settings.update({
-                        "area_mode": "radius",
-                        "center_lat": parse_setting_number(
-                            request.form, "center_lat", -90.0, 90.0
-                        ),
-                        "center_lon": parse_setting_number(
-                            request.form, "center_lon", -180.0, 180.0
-                        ),
-                        "radius_km": parse_setting_number(
-                            request.form, "radius_km", 1.0, MAX_ALERT_RADIUS_KM
-                        ),
-                    })
+                area_settings = parse_alert_area_settings(request.form)
             except ValueError:
                 return redirect(url_for('visibility_settings', setting_error='invalid_alert_area'))
 
@@ -1568,6 +1636,7 @@ SETTINGS_TEMPLATE = """
         .custom-item { border-top: 1px solid var(--line); margin-top: .7rem; padding: .7rem 0; }
         .custom-item form { display: inline; margin-right: .5rem; }
         .disabled { color: #777; }
+        .save-all { margin: .25rem 0 1rem; }
         code { background: var(--panel-2); color: var(--accent); padding: .1rem .25rem; }
         @media (max-width: 600px) {
             body { margin: 1rem auto; padding: 0 .75rem; }
@@ -1589,51 +1658,44 @@ SETTINGS_TEMPLATE = """
     {% if request.args.get('custom_saved') %}<p class="saved">Custom alert settings saved.</p>{% endif %}
     {% if request.args.get('display_saved') %}<p class="saved">Display settings saved.</p>{% endif %}
     {% if request.args.get('fetch_saved') %}<p class="saved">Fetch settings saved. Refreshing alerts now.</p>{% endif %}
+    {% if request.args.get('all_saved') %}<p class="saved">All settings saved.</p>{% endif %}
     {% if request.args.get('setting_error') == 'invalid_refresh_interval' %}<p class="error">Refresh interval must be a whole number between 30 and 86400 seconds.</p>{% endif %}
     {% if request.args.get('setting_error') == 'invalid_alert_area' %}<p class="error">Area settings are invalid. Check the coordinate ranges, ensure minimums are below maximums, and use a radius from 1 to 20000 km.</p>{% endif %}
     {% if custom_error %}<p class="error">{{ custom_error }}</p>{% endif %}
-    <form class="custom-form" method="post">
-        <input type="hidden" name="action" value="set_refresh_interval">
-        <label>
-            Alert refresh interval (seconds)
-            <input type="number" name="refresh_interval_seconds" min="30" max="86400" step="1" value="{{ refresh_interval_seconds }}" required>
-        </label>
-        <small class="custom-time-help">The default is 60 seconds. Saving changes triggers a refresh immediately.</small>
-        <button type="submit">Save refresh interval</button>
-    </form>
-    <form class="custom-form" method="post">
-        <input type="hidden" name="action" value="set_alert_area">
-        <label class="custom-option">
-            <input id="use-radius" type="checkbox" name="use_radius" value="1"{% if alert_area_settings.area_mode == 'radius' %} checked{% endif %}>
-            <span>Use radius instead of a rectangular area</span>
-        </label>
-        <div id="area-fields"{% if alert_area_settings.area_mode == 'radius' %} hidden{% endif %}>
-            <div class="custom-grid">
-                <label>Minimum latitude<input type="number" name="min_lat" min="-90" max="90" step="any" value="{{ alert_area_settings.min_lat }}" required></label>
-                <label>Maximum latitude<input type="number" name="max_lat" min="-90" max="90" step="any" value="{{ alert_area_settings.max_lat }}" required></label>
-                <label>Minimum longitude<input type="number" name="min_lon" min="-180" max="180" step="any" value="{{ alert_area_settings.min_lon }}" required></label>
-                <label>Maximum longitude<input type="number" name="max_lon" min="-180" max="180" step="any" value="{{ alert_area_settings.max_lon }}" required></label>
+    <button class="save-all" type="submit" form="settings-form">Save all settings</button>
+    <form id="settings-form" method="post">
+        <input type="hidden" name="action" value="save_all_settings">
+        <div class="custom-form">
+            <label>
+                Alert refresh interval (seconds)
+                <input type="number" name="refresh_interval_seconds" min="30" max="86400" step="1" value="{{ refresh_interval_seconds }}" required>
+            </label>
+            <small class="custom-time-help">The default is 60 seconds. Saving changes triggers a refresh immediately.</small>
+            <label class="custom-option">
+                <input id="use-radius" type="checkbox" name="use_radius" value="1"{% if alert_area_settings.area_mode == 'radius' %} checked{% endif %}>
+                <span>Use radius instead of a rectangular area</span>
+            </label>
+            <div id="area-fields"{% if alert_area_settings.area_mode == 'radius' %} hidden{% endif %}>
+                <div class="custom-grid">
+                    <label>Minimum latitude<input type="number" name="min_lat" min="-90" max="90" step="any" value="{{ alert_area_settings.min_lat }}" required></label>
+                    <label>Maximum latitude<input type="number" name="max_lat" min="-90" max="90" step="any" value="{{ alert_area_settings.max_lat }}" required></label>
+                    <label>Minimum longitude<input type="number" name="min_lon" min="-180" max="180" step="any" value="{{ alert_area_settings.min_lon }}" required></label>
+                    <label>Maximum longitude<input type="number" name="max_lon" min="-180" max="180" step="any" value="{{ alert_area_settings.max_lon }}" required></label>
+                </div>
             </div>
-        </div>
-        <div id="radius-fields"{% if alert_area_settings.area_mode != 'radius' %} hidden{% endif %}>
-            <div class="custom-grid">
-                <label>Center latitude<input type="number" name="center_lat" min="-90" max="90" step="any" value="{{ alert_area_settings.center_lat }}" required></label>
-                <label>Center longitude<input type="number" name="center_lon" min="-180" max="180" step="any" value="{{ alert_area_settings.center_lon }}" required></label>
-                <label>Radius (km)<input type="number" name="radius_km" min="1" max="20000" step="any" value="{{ alert_area_settings.radius_km }}" required></label>
+            <div id="radius-fields"{% if alert_area_settings.area_mode != 'radius' %} hidden{% endif %}>
+                <div class="custom-grid">
+                    <label>Center latitude<input type="number" name="center_lat" min="-90" max="90" step="any" value="{{ alert_area_settings.center_lat }}" required></label>
+                    <label>Center longitude<input type="number" name="center_lon" min="-180" max="180" step="any" value="{{ alert_area_settings.center_lon }}" required></label>
+                    <label>Radius (km)<input type="number" name="radius_km" min="1" max="20000" step="any" value="{{ alert_area_settings.radius_km }}" required></label>
+                </div>
+                <small class="custom-time-help">The alert service accepts rectangular searches only. Radius mode queries the enclosing rectangle, so alerts in its corners may also be included.</small>
             </div>
-            <small class="custom-time-help">The alert service accepts rectangular searches only. Radius mode queries the enclosing rectangle, so alerts in its corners may also be included.</small>
+            <label class="custom-option">
+                <input type="checkbox" name="show_category_copy_buttons" value="1"{% if show_category_copy_buttons %} checked{% endif %}>
+                <span>Show copy alert buttons on the alert categories page</span>
+            </label>
         </div>
-        <button type="submit">Save alert area</button>
-    </form>
-    <form class="custom-form" method="post">
-        <input type="hidden" name="action" value="set_category_copy_buttons">
-        <label class="custom-option">
-            <input type="checkbox" name="show_category_copy_buttons" value="1"{% if show_category_copy_buttons %} checked{% endif %}>
-            <span>Show copy alert buttons on the alert categories page</span>
-        </label>
-        <button type="submit">Save display settings</button>
-    </form>
-    <form method="post">
         <details>
             <summary>Active alerts ({{ active_alerts|length }})</summary>
             {% for alert in active_alerts %}
@@ -1648,20 +1710,17 @@ SETTINGS_TEMPLATE = """
             <p class="empty">No active alerts have been fetched yet.</p>
             {% endfor %}
         </details>
-        <button type="submit">Save visibility settings</button>
     </form>
     <details class="custom-section"{% if request.args.get('custom_open') or custom_error %} open{% endif %}>
         <summary>Custom alerts ({{ custom_alerts|length }})</summary>
         <p>Create map-only alerts for testing or demonstrations. They are stored separately from FPAS alerts.</p>
-        <form class="custom-form" method="post">
-            <input type="hidden" name="action" value="set_custom_time_filter">
+        <div class="custom-form">
             <label class="custom-option">
-                <input type="checkbox" name="show_all_custom_alerts" value="1"{% if show_all_custom_alerts %} checked{% endif %}>
+                <input type="checkbox" name="show_all_custom_alerts" value="1" form="settings-form"{% if show_all_custom_alerts %} checked{% endif %}>
                 <span>Show all custom alerts regardless of start/end time</span>
             </label>
             <small class="custom-time-help">Uncheck to show only custom alerts within their configured time window. Missing or invalid time boundaries are treated as unlimited.</small>
-            <button type="submit">Save custom alert display option</button>
-        </form>
+        </div>
         <form class="custom-form" method="post" enctype="multipart/form-data">
             <input type="hidden" name="action" value="add_custom_xml">
             <label class="{% if invalid_field == 'custom_xml' %}invalid{% endif %}">
@@ -1703,6 +1762,12 @@ const radiusFields = document.querySelector('#radius-fields');
 function updateAreaModeFields() {
     areaFields.hidden = radiusToggle.checked;
     radiusFields.hidden = !radiusToggle.checked;
+    areaFields.querySelectorAll('input').forEach(input => {
+        input.disabled = radiusToggle.checked;
+    });
+    radiusFields.querySelectorAll('input').forEach(input => {
+        input.disabled = !radiusToggle.checked;
+    });
 }
 radiusToggle.addEventListener('change', updateAreaModeFields);
 updateAreaModeFields();

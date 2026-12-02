@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import threading
 
 from werkzeug.serving import make_server
@@ -9,9 +10,29 @@ import app as alert_app
 HOST = "127.0.0.1"
 PORT = 5000
 APP_ICON_PATH = Path(__file__).resolve().parent / "Extras" / "logo.ico"
+APP_USER_MODEL_ID = "NickIsOnYT.FPASAlertViewer"
+
+
+def set_windows_taskbar_app_id():
+    if os.name != "nt":
+        return
+
+    import ctypes
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    set_app_id = shell32.SetCurrentProcessExplicitAppUserModelID
+    set_app_id.argtypes = [ctypes.c_wchar_p]
+    set_app_id.restype = ctypes.c_long
+    result = set_app_id(APP_USER_MODEL_ID)
+    if result < 0:
+        raise OSError(
+            f"Unable to set the Windows taskbar app ID "
+            f"(HRESULT 0x{result & 0xFFFFFFFF:08X})."
+        )
 
 
 def main():
+    set_windows_taskbar_app_id()
     import webview
 
     alert_app.DESKTOP_MODE = True

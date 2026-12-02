@@ -132,6 +132,12 @@ class AlertRegressionTests(unittest.TestCase):
         self.assertIn(b"data-copy-alert", category_page.data)
         self.assertIn(b"Copy alert text", category_page.data)
         self.assertEqual(category_page.data.count(b'<button type="button" data-fetch-refresh>'), 1)
+        self.assertNotIn(b"FOSSWARN / FPAS", map_page.data)
+        self.assertNotIn(b"Active alerts from the global CAP feed", map_page.data)
+        self.assertIn(b'id="filters-toggle"', map_page.data)
+        self.assertIn(b'aria-controls="map-filters"', map_page.data)
+        self.assertIn(b'id="map-filters"', map_page.data)
+        self.assertIn(b"mapFilters.hidden = expanded", map_page.data)
         self.assertIn(b'id="category"', map_page.data)
         self.assertIn(b"data-fetch-toggle", map_page.data)
         self.assertIn(b"'New Alerts'", map_page.data)
@@ -237,6 +243,86 @@ class AlertRegressionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertIn("fetch_saved=1", response.headers["Location"])
         self.assertTrue(refresh_requested.is_set())
+
+    def test_save_all_settings_updates_everything_with_one_submission(self):
+        refresh_requested = threading.Event()
+        with tempfile.TemporaryDirectory() as settings_dir:
+            settings_path = os.path.join(settings_dir, "visibility.json")
+            with (
+                patch.object(app, "VISIBILITY_SETTINGS_PATH", settings_path),
+                patch.object(app, "CUSTOM_ALERTS_PATH", os.path.join(settings_dir, "custom.json")),
+                patch.object(app, "load_custom_alerts", return_value=[]),
+                patch.object(app, "refresh_requested", refresh_requested),
+                patch.object(app, "sync_in_progress", False),
+                patch.object(app, "next_sync_at", 1.0),
+                patch.dict(
+                    app.ALERT_CACHE,
+                    {"shown-alert": {}, "hidden-alert": {}},
+                    clear=True,
+                ),
+            ):
+                client = app.app.test_client()
+                settings_page = client.get("/settings")
+                response = client.post(
+                    "/settings",
+                    data={
+                        "action": "save_all_settings",
+                        "refresh_interval_seconds": "240",
+                        "use_radius": "1",
+                        "center_lat": "45",
+                        "center_lon": "-70",
+                        "radius_km": "75",
+                        "show_category_copy_buttons": "1",
+                        "visible_alert_ids": ["shown-alert"],
+                    },
+                )
+                saved_settings = app.load_visibility_settings()
+
+        self.assertEqual(settings_page.data.count(b"Save all settings"), 1)
+        self.assertNotIn(b"Save refresh interval", settings_page.data)
+        self.assertNotIn(b"Save alert area", settings_page.data)
+        self.assertNotIn(b"Save visibility settings", settings_page.data)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("all_saved=1", response.headers["Location"])
+        self.assertIn("fetch_saved=1", response.headers["Location"])
+        self.assertEqual(saved_settings["hidden_alert_ids"], ["hidden-alert"])
+        self.assertEqual(saved_settings["refresh_interval_seconds"], 240)
+        self.assertEqual(saved_settings["alert_area_mode"], "radius")
+        self.assertEqual(saved_settings["alert_center_lat"], 45.0)
+        self.assertEqual(saved_settings["alert_center_lon"], -70.0)
+        self.assertEqual(saved_settings["alert_radius_km"], 75.0)
+        self.assertTrue(saved_settings["show_category_copy_buttons"])
+        self.assertFalse(saved_settings["show_all_custom_alerts"])
+        self.assertTrue(refresh_requested.is_set())
+
+    def test_save_all_settings_does_not_partially_save_invalid_values(self):
+        refresh_requested = threading.Event()
+        with tempfile.TemporaryDirectory() as settings_dir:
+            settings_path = os.path.join(settings_dir, "visibility.json")
+            with (
+                patch.object(app, "VISIBILITY_SETTINGS_PATH", settings_path),
+                patch.object(app, "CUSTOM_ALERTS_PATH", os.path.join(settings_dir, "custom.json")),
+                patch.object(app, "load_custom_alerts", return_value=[]),
+                patch.object(app, "refresh_requested", refresh_requested),
+            ):
+                client = app.app.test_client()
+                response = client.post(
+                    "/settings",
+                    data={
+                        "action": "save_all_settings",
+                        "refresh_interval_seconds": "240",
+                        "use_radius": "1",
+                        "center_lat": "45",
+                        "center_lon": "-70",
+                        "radius_km": "0",
+                        "show_category_copy_buttons": "1",
+                    },
+                )
+                saved_settings = app.load_visibility_settings()
+
+        self.assertIn("setting_error=invalid_alert_area", response.headers["Location"])
+        self.assertEqual(saved_settings, {})
+        self.assertFalse(refresh_requested.is_set())
 
     def test_radius_area_settings_query_dateline_boxes_and_persist(self):
         area_settings = app.DEFAULT_ALERT_AREA_SETTINGS.copy()
@@ -356,6 +442,7 @@ class AlertRegressionTests(unittest.TestCase):
         with (
             patch.dict(sys.modules, {"webview": webview}),
             patch.object(desktop.alert_app, "DESKTOP_MODE", False),
+            patch.object(desktop, "set_windows_taskbar_app_id") as set_taskbar_app_id,
             patch.object(desktop, "make_server", return_value=server) as make_server,
             patch.object(
                 desktop.alert_app,
@@ -367,6 +454,7 @@ class AlertRegressionTests(unittest.TestCase):
             self.assertTrue(desktop.alert_app.DESKTOP_MODE)
 
         self.assertTrue(startup_started.wait(timeout=1))
+        set_taskbar_app_id.assert_called_once_with()
         self.assertTrue(desktop.APP_ICON_PATH.is_file())
         make_server.assert_called_once_with("127.0.0.1", 5000, app.app)
         webview.create_window.assert_called_once_with(
@@ -629,7 +717,10 @@ class AlertRegressionTests(unittest.TestCase):
             )
 
         self.assertIn(b'name="show_all_custom_alerts"', settings_response.data)
-        self.assertIn(b'name="show_all_custom_alerts" value="1" checked', settings_response.data)
+        self.assertIn(
+            b'name="show_all_custom_alerts" value="1" form="settings-form" checked',
+            settings_response.data,
+        )
         self.assertEqual(response.status_code, 302)
         self.assertIn("custom_saved=1", response.headers["Location"])
         save_show_all.assert_called_once_with(False)
