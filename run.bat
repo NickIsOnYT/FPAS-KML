@@ -1,2 +1,4 @@
 python -m pip install -r requirements.txt
-python desktop.py
+pyinstaller desktop.py
+cd dist\desktop
+desktop
