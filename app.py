@@ -57,6 +57,7 @@ DEFAULT_ALERT_AREA_SETTINGS = {
 MAX_CAP_XML_UPLOAD_BYTES = 5 * 1024 * 1024
 CAP_LONGITUDE_TOLERANCE = 0.02
 sync_state_lock = threading.Lock()
+initial_sync_complete = threading.Event()
 next_sync_at = time.time() + DEFAULT_REFRESH_INTERVAL_SECONDS
 FETCH_CONTROLS_HTML = """
 <div class="fetch-controls" aria-label="Alert fetching controls">
@@ -185,6 +186,13 @@ def load_show_category_copy_buttons():
 
 def save_show_category_copy_buttons(show_buttons):
     update_visibility_settings(show_category_copy_buttons=bool(show_buttons))
+
+def load_desktop_wait_for_initial_sync():
+    value = load_visibility_settings().get("desktop_wait_for_initial_sync", False)
+    return value if isinstance(value, bool) else False
+
+def save_desktop_wait_for_initial_sync(wait_for_sync):
+    update_visibility_settings(desktop_wait_for_initial_sync=bool(wait_for_sync))
 
 def load_refresh_interval_seconds():
     value = load_visibility_settings().get(
@@ -866,6 +874,7 @@ def fetch_single_alert(alert_id):
 
 def background_alert_harvester():
     global ALERT_CACHE, NEW_ALERT_IDS, PREVIOUSLY_SEEN_IDS, next_sync_at, sync_in_progress, sync_generation
+    first_sync_pending = True
     print("[Background Thread] Started alert harvester worker.", flush=True)
     while True:
         if fetching_paused.is_set():
@@ -939,11 +948,15 @@ def background_alert_harvester():
             sync_in_progress = False
             sync_generation += 1
             next_sync_at = None if fetching_paused.is_set() else time.time() + refresh_interval_seconds
+        if first_sync_pending:
+            initial_sync_complete.set()
+            first_sync_pending = False
         refresh_requested.wait(
             None if fetching_paused.is_set() else refresh_interval_seconds
         )
 
 def start_background_services():
+    initial_sync_complete.clear()
     load_local_disk_cache()
     worker = threading.Thread(target=background_alert_harvester, daemon=True)
     worker.start()
@@ -1289,10 +1302,14 @@ const map = L.map('map', { zoomControl: false, preferCanvas: true }).setView([25
 L.control.zoom({ position: 'bottomright' }).addTo(map);
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap contributors', maxZoom: 19 }).addTo(map);
 const layers = L.layerGroup().addTo(map);
+const MIN_PIN_ZOOM = 5;
 let alerts = [];
 let hasFitted = false;
 let hasLoadedAlerts = false;
 let mapRefreshInProgress = false;
+let pinsVisible = map.getZoom() >= MIN_PIN_ZOOM;
+let layerGroupsById = {};
+let pendingPopupAlertId = null;
 let requestedCategory = new URLSearchParams(location.search).get('category') || 'all';
 
 function severityKey(value) {
@@ -1324,9 +1341,14 @@ function drawAlert(alert, markerPosition, popupContent) {
             L.circle([geometry.coords[0][1], geometry.coords[0][0]], { color: alert.polygon_color, weight: 3, opacity: .95, fillColor: alert.polygon_color, fillOpacity: .18, radius: geometry.radius_meters || 0 }).bindPopup(popupContent, { maxHeight: 360, maxWidth: 360 }).addTo(group);
         }
     });
-    const marker = L.marker(markerPosition || alert.center, { icon: L.divIcon({ className: '', html: `<div class="alert-pin" style="--pin-color:${alert.pin_color}"></div>`, iconSize: [22, 22], iconAnchor: [11, 22] }) }).bindPopup(popupContent, { maxHeight: 360, maxWidth: 360 });
-    marker.addTo(group);
+    if (map.getZoom() >= MIN_PIN_ZOOM) {
+        const marker = L.marker(markerPosition || alert.center, { icon: L.divIcon({ className: '', html: `<div class="alert-pin" style="--pin-color:${alert.pin_color}"></div>`, iconSize: [22, 22], iconAnchor: [11, 22] }) }).bindPopup(popupContent, { maxHeight: 360, maxWidth: 360 });
+        marker.addTo(group);
+    }
     return group;
+}
+function openAlertPopups(alertId) {
+    layerGroupsById[alertId]?.eachLayer(layer => layer.openPopup?.());
 }
 function visibleAlerts() {
     const query = document.querySelector('#search').value.toLowerCase().trim();
@@ -1355,6 +1377,8 @@ function updateCategoryOptions() {
 }
 function render() {
     layers.clearLayers();
+    layerGroupsById = {};
+    pinsVisible = map.getZoom() >= MIN_PIN_ZOOM;
     const filtered = visibleAlerts();
     const list = document.querySelector('#alert-list');
     list.innerHTML = filtered.length ? filtered.map(alert => `<article class="alert-row" data-id="${escapeHtml(alert.id)}" style="--severity:${alert.pin_color}"><div class="alert-title">${escapeHtml(alert.event_type)}${alert.is_new ? '<span class="new-label">NEW</span>' : ''}</div><div class="alert-meta">${escapeHtml([...new Set(alert.geometries.map(geometry => geometry.location_name))].join(', '))}</div><div class="severity">${escapeHtml(alert.severity)}</div></article>`).join('') : '<div class="empty">No alerts match the current filters.</div>';
@@ -1372,8 +1396,19 @@ function render() {
         const radius = count > 1 ? 0.0015 : 0;
         const markerPosition = [alert.center[0] + Math.sin(angle) * radius, alert.center[1] + Math.cos(angle) * radius];
         const group = drawAlert(alert, markerPosition, popupForAlerts(alertsByCenter[centerKey])).addTo(layers);
+        layerGroupsById[alert.id] = group;
         const row = Array.from(list.querySelectorAll('.alert-row')).find(item => item.dataset.id === alert.id);
-        row?.addEventListener('click', () => { document.querySelectorAll('.alert-row').forEach(item => item.classList.remove('active')); row.classList.add('active'); map.flyTo(alert.center, Math.max(map.getZoom(), 6), { duration: .7 }); group.eachLayer(layer => layer.openPopup?.()); });
+        row?.addEventListener('click', () => {
+            document.querySelectorAll('.alert-row').forEach(item => item.classList.remove('active'));
+            row.classList.add('active');
+            const targetZoom = Math.max(map.getZoom(), 6);
+            if (map.getZoom() === targetZoom) {
+                openAlertPopups(alert.id);
+            } else {
+                pendingPopupAlertId = alert.id;
+            }
+            map.flyTo(alert.center, targetZoom, { duration: .7 });
+        });
     });
     document.querySelector('#count').textContent = `${filtered.length} of ${alerts.length} alerts shown`;
     document.querySelector('#map-status').textContent = `${filtered.length} mapped alerts`;
@@ -1418,6 +1453,15 @@ filtersToggle.addEventListener('click', () => {
     filtersToggle.setAttribute('aria-expanded', String(!expanded));
     mapFilters.hidden = expanded;
     filtersToggle.textContent = expanded ? 'Show search & filters' : 'Hide search & filters';
+});
+map.on('zoomend', () => {
+    const showPins = map.getZoom() >= MIN_PIN_ZOOM;
+    if (showPins !== pinsVisible) render();
+    if (pendingPopupAlertId !== null) {
+        const alertId = pendingPopupAlertId;
+        pendingPopupAlertId = null;
+        openAlertPopups(alertId);
+    }
 });
 window.addEventListener('alerts-server-sync-complete', loadAlerts);
 loadAlerts();
@@ -1472,6 +1516,9 @@ def visibility_settings():
                 ),
                 "show_category_copy_buttons": (
                     request.form.get("show_category_copy_buttons") == "1"
+                ),
+                "desktop_wait_for_initial_sync": (
+                    request.form.get("desktop_wait_for_initial_sync") == "1"
                 ),
             }
             updates.update({
@@ -1564,7 +1611,7 @@ def visibility_settings():
             else:
                 invalid_field = "custom_polygon" if "polygon" in custom_error.lower() else "custom_title"
             custom_alerts = sorted(custom_alerts, key=get_alert_start_time, reverse=True)
-            return render_template_string(SETTINGS_TEMPLATE, active_alerts=active_alerts, hidden_ids=load_hidden_alert_ids(), custom_alerts=custom_alerts, get_alert_display_name=get_alert_display_name, custom_error=custom_error, custom_form=request.form.to_dict(), invalid_field=invalid_field, show_all_custom_alerts=load_show_all_custom_alerts(), show_category_copy_buttons=load_show_category_copy_buttons(), refresh_interval_seconds=load_refresh_interval_seconds(), alert_area_settings=load_alert_area_settings())
+            return render_template_string(SETTINGS_TEMPLATE, active_alerts=active_alerts, hidden_ids=load_hidden_alert_ids(), custom_alerts=custom_alerts, get_alert_display_name=get_alert_display_name, custom_error=custom_error, custom_form=request.form.to_dict(), invalid_field=invalid_field, show_all_custom_alerts=load_show_all_custom_alerts(), show_category_copy_buttons=load_show_category_copy_buttons(), refresh_interval_seconds=load_refresh_interval_seconds(), desktop_wait_for_initial_sync=load_desktop_wait_for_initial_sync(), alert_area_settings=load_alert_area_settings())
 
         with cache_lock:
             active_ids = {str(alert_id) for alert_id in ALERT_CACHE}
@@ -1591,6 +1638,7 @@ def visibility_settings():
         show_all_custom_alerts=load_show_all_custom_alerts(),
         show_category_copy_buttons=load_show_category_copy_buttons(),
         refresh_interval_seconds=load_refresh_interval_seconds(),
+        desktop_wait_for_initial_sync=load_desktop_wait_for_initial_sync(),
         alert_area_settings=load_alert_area_settings())
 
 SETTINGS_TEMPLATE = """
@@ -1695,6 +1743,11 @@ SETTINGS_TEMPLATE = """
                 <input type="checkbox" name="show_category_copy_buttons" value="1"{% if show_category_copy_buttons %} checked{% endif %}>
                 <span>Show copy alert buttons on the alert categories page</span>
             </label>
+            <label class="custom-option">
+                <input type="checkbox" name="desktop_wait_for_initial_sync" value="1"{% if desktop_wait_for_initial_sync %} checked{% endif %}>
+                <span>Desktop app: wait for the first alert sync before opening the window</span>
+            </label>
+            <small class="custom-time-help">This option only affects the desktop launcher. The local web server always starts immediately.</small>
         </div>
         <details>
             <summary>Active alerts ({{ active_alerts|length }})</summary>

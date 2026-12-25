@@ -8,6 +8,14 @@
 
 Very short intervals make more requests to the alert service.
 
+### Choose when the desktop window opens
+
+1. Open **Alert settings** from the viewer's home page.
+2. Enable **Desktop app: wait for the first alert sync before opening the window**.
+3. Save all settings, then restart the desktop app.
+
+When enabled, the desktop launcher waits for the first FPAS sync attempt to finish before opening the program window. The local web server is unaffected and always starts immediately.
+
 ### Adjust the alert search area
 
 1. Open **Alert settings**.

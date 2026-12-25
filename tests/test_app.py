@@ -143,6 +143,9 @@ class AlertRegressionTests(unittest.TestCase):
         self.assertIn(b"'New Alerts'", map_page.data)
         self.assertEqual(map_page.data.count(b'<button type="button" data-fetch-refresh>'), 1)
         self.assertIn(b"(alert.categories || []).includes(selectedCategory)", map_page.data)
+        self.assertIn(b"const MIN_PIN_ZOOM = 5", map_page.data)
+        self.assertIn(b"map.getZoom() >= MIN_PIN_ZOOM", map_page.data)
+        self.assertIn(b"map.on('zoomend'", map_page.data)
 
     def test_new_alerts_get_a_dedicated_category(self):
         alert = {
@@ -273,6 +276,7 @@ class AlertRegressionTests(unittest.TestCase):
                         "center_lon": "-70",
                         "radius_km": "75",
                         "show_category_copy_buttons": "1",
+                        "desktop_wait_for_initial_sync": "1",
                         "visible_alert_ids": ["shown-alert"],
                     },
                 )
@@ -282,6 +286,7 @@ class AlertRegressionTests(unittest.TestCase):
         self.assertNotIn(b"Save refresh interval", settings_page.data)
         self.assertNotIn(b"Save alert area", settings_page.data)
         self.assertNotIn(b"Save visibility settings", settings_page.data)
+        self.assertIn(b'name="desktop_wait_for_initial_sync"', settings_page.data)
         self.assertEqual(response.status_code, 302)
         self.assertIn("all_saved=1", response.headers["Location"])
         self.assertIn("fetch_saved=1", response.headers["Location"])
@@ -292,6 +297,7 @@ class AlertRegressionTests(unittest.TestCase):
         self.assertEqual(saved_settings["alert_center_lon"], -70.0)
         self.assertEqual(saved_settings["alert_radius_km"], 75.0)
         self.assertTrue(saved_settings["show_category_copy_buttons"])
+        self.assertTrue(saved_settings["desktop_wait_for_initial_sync"])
         self.assertFalse(saved_settings["show_all_custom_alerts"])
         self.assertTrue(refresh_requested.is_set())
 
@@ -449,6 +455,12 @@ class AlertRegressionTests(unittest.TestCase):
                 "start_background_services",
                 side_effect=startup_started.set,
             ),
+            patch.object(
+                desktop.alert_app,
+                "load_desktop_wait_for_initial_sync",
+                return_value=False,
+            ),
+            patch.object(desktop, "wait_for_initial_sync") as wait_for_initial_sync,
         ):
             desktop.main()
             self.assertTrue(desktop.alert_app.DESKTOP_MODE)
@@ -467,8 +479,41 @@ class AlertRegressionTests(unittest.TestCase):
         webview.start.assert_called_once_with(
             icon=str(desktop.APP_ICON_PATH),
         )
+        wait_for_initial_sync.assert_not_called()
         self.assertTrue(server.shutdown_called)
 
+    def test_desktop_launcher_can_wait_for_initial_sync(self):
+        class FakeServer:
+            def __init__(self):
+                self.shutdown_event = threading.Event()
+                self.shutdown_called = False
+
+            def serve_forever(self):
+                self.shutdown_event.wait()
+
+            def shutdown(self):
+                self.shutdown_called = True
+                self.shutdown_event.set()
+
+        server = FakeServer()
+        webview = Mock()
+        with (
+            patch.dict(sys.modules, {"webview": webview}),
+            patch.object(desktop, "set_windows_taskbar_app_id"),
+            patch.object(desktop, "make_server", return_value=server),
+            patch.object(desktop.alert_app, "start_background_services"),
+            patch.object(
+                desktop.alert_app,
+                "load_desktop_wait_for_initial_sync",
+                return_value=True,
+            ),
+            patch.object(desktop, "wait_for_initial_sync") as wait_for_initial_sync,
+        ):
+            desktop.main()
+
+        wait_for_initial_sync.assert_called_once_with()
+        webview.create_window.assert_called_once()
+        self.assertTrue(server.shutdown_called)
 
     def test_cap_xml_upload_adds_mappable_custom_alert(self):
         saved_alerts = []

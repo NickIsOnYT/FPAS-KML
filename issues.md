@@ -1,8 +1,5 @@
 ## Issues
 
-- The desktop program launches while the app is initializing. add an option to make it only launch the program window when it finishes syncing with the FPAS server.
-- Only load pins after a certain zoom amount.
-
 
 ## Issues for later
 

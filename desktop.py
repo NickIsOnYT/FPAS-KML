@@ -31,6 +31,10 @@ def set_windows_taskbar_app_id():
         )
 
 
+def wait_for_initial_sync():
+    alert_app.initial_sync_complete.wait()
+
+
 def main():
     set_windows_taskbar_app_id()
     import webview
@@ -46,6 +50,10 @@ def main():
     startup_thread.start()
 
     try:
+        if alert_app.load_desktop_wait_for_initial_sync():
+            print("[Desktop] Waiting for the first FPAS alert sync...", flush=True)
+            wait_for_initial_sync()
+            print("[Desktop] Initial FPAS sync finished; opening window.", flush=True)
         window = webview.create_window(
             "FPAS Alert Viewer",
             f"http://{HOST}:{PORT}/",
